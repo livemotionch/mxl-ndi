@@ -149,7 +149,8 @@ the SDK uses its TCP connection per stream.
 
 - `id`: 1-64 letters, digits, `-`, `_`, `.`; unique. `label` (default the id)
   names the NMOS resources: input senders `<label> Video` / `<label> Audio`,
-  output receivers the same. `ndi.source` / `ndi.name` may also be given at
+  output receivers the same, with the BCP-002-01 group hint
+  `<label>:Video` / `<label>:Audio` (one group per input or output, 0.2.1). `ndi.source` / `ndi.name` may also be given at
   the top level; an output's `name` defaults to the label (no parentheses:
   NDI makes it `HOST (name)`). Other fields are ignored.
 - NMOS IDs and MXL flow IDs derive from the node seed and the key

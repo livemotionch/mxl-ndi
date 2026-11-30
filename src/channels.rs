@@ -176,7 +176,7 @@ impl Channels {
                     self.shared.clone(),
                     slot.clone(),
                 )?;
-                nmos::add_output(&self.node, &self.config, &slot)?;
+                nmos::add_output(&self.node, &slot)?;
                 let mut list = self
                     .shared
                     .outputs
@@ -347,7 +347,7 @@ impl Channels {
                 }
                 if c.label != cur.label {
                     *lock(&slot.label) = c.label.clone();
-                    nmos::add_output(&self.node, &self.config, &slot)?;
+                    nmos::add_output(&self.node, &slot)?;
                 }
             }
         }

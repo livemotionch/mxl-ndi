@@ -36,6 +36,11 @@ frame-sync as an option), the UHD → HD and rounded P216 conversions,
   Routes and input sources are kept across restarts.
 - Status page and JSON (`/api/status`), `GET /api/sources`,
   `PUT /api/inputs/<n>`, `/metrics` for Prometheus — as lm-mxl-omt.
+- **Channels** (0.2.0): with `NDI_CHANNELS_JSON` the inputs and outputs are
+  named channels, added, changed and removed at run time through
+  `/api/v1/channels` while the others keep running (the livemixer
+  orchestrator's pooled model, like mxl-srt-gateway). See
+  [Channels](#channels).
 
 Rust; the NDI SDK's C API, loaded with `dlopen` and `NDIlib_v5_load()`.
 
@@ -132,11 +137,48 @@ modes, UDP 5353 (mDNS), TCP 5959 (a discovery server). All clear of OMT's
 6400–6431 as long as fewer than ~440 NDI streams run. On one host (loopback)
 the SDK uses its TCP connection per stream.
 
+## Channels
+
+`NDI_CHANNELS_JSON` (an array, or `{"channels": [...]}`) replaces
+`NDI_INPUTS` / `NDI_OUTPUTS` and may be empty. A channel:
+
+```json
+{"id": "cam-ndi", "label": "cam-ndi", "direction": "input",  "enabled": true, "ndi": {"source": "HOST (Name)"}}
+{"id": "pgm-ndi", "label": "pgm-ndi", "direction": "output", "enabled": true, "ndi": {"name": "PGM"}}
+```
+
+- `id`: 1-64 letters, digits, `-`, `_`, `.`; unique. `label` (default the id)
+  names the NMOS resources: input senders `<label> Video` / `<label> Audio`,
+  output receivers the same. `ndi.source` / `ndi.name` may also be given at
+  the top level; an output's `name` defaults to the label (no parentheses:
+  NDI makes it `HOST (name)`). Other fields are ignored.
+- NMOS IDs and MXL flow IDs derive from the node seed and the key
+  `in-<id>` / `out-<id>`: they don't change when a channel is changed or the
+  bridge restarts. (With `NDI_INPUTS` / `NDI_OUTPUTS` the channels are `1`,
+  `2`, … labelled `NDI In 1`, …, which are the IDs of 0.1.)
+- `GET /api/v1/channels` (each with its `state` and `error`),
+  `POST /api/v1/channels` (201), `GET|PUT|DELETE /api/v1/channels/{id}`.
+  Errors: 400 (invalid), 404, 409 (exists, or the bridge runs with
+  `NDI_INPUTS` / `NDI_OUTPUTS`, whose channels are fixed). `PUT` touches only
+  what changed: an input's source and `enabled` and an output's NDI name and
+  `enabled` change live (the input reconnects; the output re-creates its NDI
+  sender and keeps its routes); a new label replaces the NMOS documents (same
+  IDs); a new direction replaces the channel. A disabled input writes black
+  and silence, a disabled output announces nothing.
+- `DELETE` stops the channel's thread, removes its NMOS resources and lets
+  MXL delete an input's flows (unless a reader still holds them).
+- The list is saved to `NDI_STATE_DIR/channels.json` with the
+  `NDI_CHANNELS_JSON` it started from. At start the saved list wins while the
+  environment holds that same JSON (a restart: the API's changes are kept); a
+  different JSON (the container was re-created with a newer list) wins over
+  it.
+
 ## Configuration
 
 | Variable | Default | |
 |---|---|---|
 | `VIDEO_FORMAT` | `1080p50` | House format of the input flows (720/1080/2160, p23.98…p60) |
+| `NDI_CHANNELS_JSON` | – | The inputs and outputs as channels (see [Channels](#channels)); set: `NDI_INPUTS`, `NDI_OUTPUTS`, `NDI_IN<n>_SOURCE`, `NDI_OUT<n>_NAME` are ignored |
 | `NDI_INPUTS` / `NDI_OUTPUTS` | 1 / 1 | Number of NDI inputs and outputs (0–32) |
 | `NDI_IN<n>_SOURCE` | – | Source of input n: `HOST (Name)`, `ndi://ip:port` or `HOST (Name)@ip:port`. Also set at run time in the UI / `PUT /api/inputs/<n>` (saved in `NDI_STATE_DIR/sources.json`; the environment wins at start) |
 | `NDI_OUT<n>_NAME` | `<prefix> Out <n>` | NDI source name of output n (the full name is `HOST (name)`) |
@@ -292,3 +334,9 @@ Known gaps:
   2 s, so a single slow frame can keep an input at 2 grains (40 ms).
 - NDI discovery over mDNS needs an avahi-daemon; the image runs one in the
   container as root before dropping to `RUN_AS`.
+- The NDI ports are the SDK's (5960, 5961 and up): another NDI process on the
+  host started first takes them and moves the bridge's up, so a firewall
+  opening 5960 + outputs only fits a host where the bridge is the only NDI
+  sender.
+- Channels: an input's MXL flows are made with its label at creation; a new
+  label renames its NMOS resources but not the flow definitions.

@@ -8,12 +8,11 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lm_mxl_ndi::channels::Channels;
 use lm_mxl_ndi::config::Config;
-use lm_mxl_ndi::input::Input;
 use lm_mxl_ndi::mxlio::{self, domain};
-use lm_mxl_ndi::output::Output;
 use lm_mxl_ndi::state::Shared;
-use lm_mxl_ndi::{api, ndi, nmos};
+use lm_mxl_ndi::{api, channel, ndi, nmos};
 
 const EX_CONFIG: u8 = 78;
 const EX_UNAVAILABLE: u8 = 75;
@@ -54,11 +53,24 @@ fn main() -> ExitCode {
 
 async fn run(config: Config) -> ExitCode {
     tracing::info!(
-        "lm-mxl-ndi {} starting: {}, {} NDI input(s), {} NDI output(s), input sync {:?}",
+        "lm-mxl-ndi {} starting: {}, {} NDI input(s), {} NDI output(s){}, input sync {:?}",
         api::VERSION,
         config.format.name(),
-        config.inputs.len(),
-        config.outputs.len(),
+        config
+            .channels
+            .iter()
+            .filter(|c| c.direction == channel::Direction::Input)
+            .count(),
+        config
+            .channels
+            .iter()
+            .filter(|c| c.direction == channel::Direction::Output)
+            .count(),
+        if config.channels_seed.is_some() {
+            " (NDI_CHANNELS_JSON)"
+        } else {
+            ""
+        },
         config.in_sync
     );
     let tai_offset_s = mxl_nmos::clock::tai_utc_offset_secs();
@@ -159,54 +171,63 @@ async fn run(config: Config) -> ExitCode {
         fail(code, msg)
     };
 
-    // Input sources: the environment, else what the API set last time.
-    let sources_path = config.state_dir.join("sources.json");
-    let saved: Vec<String> = std::fs::read(&sources_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    let sources: Vec<String> = config
-        .inputs
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            if !c.source.is_empty() {
-                c.source.clone()
-            } else {
-                saved.get(i).cloned().unwrap_or_default()
-            }
-        })
-        .collect();
-    let shared = Shared::new(sources, config.outputs.len());
-    let config = Arc::new(config);
-
-    let mut inputs = Vec::new();
-    for i in 0..config.inputs.len() {
-        match Input::new(
-            &api,
-            &ndi,
-            &config.output_domain_dir,
-            config.clone(),
-            shared.clone(),
-            i,
-        ) {
-            Ok(x) => inputs.push(x),
-            Err(e) => return abort(&config, EX_CONFIG, format!("input {}: {e}", i + 1)),
-        }
-    }
-    let mut outputs = Vec::new();
-    for i in 0..config.outputs.len() {
-        match Output::new(&api, &ndi, config.clone(), shared.clone(), i) {
-            Ok(x) => outputs.push(x),
-            Err(e) => return abort(&config, EX_UNAVAILABLE, format!("output {}: {e}", i + 1)),
-        }
-    }
-
+    let shared = Shared::new();
     let connections_path = config.state_dir.join("connections.json");
     let node = match nmos::build(&config, shared.clone(), connections_path.clone()) {
         Ok(n) => n,
         Err(e) => return abort(&config, EX_CONFIG, format!("NMOS: {e}")),
     };
+    // The channels to start with. Channel mode: NDI_CHANNELS_JSON, or the
+    // list the API left when the environment still holds the same seed.
+    // Numbered mode: inputs take the source the API set last time when the
+    // environment gives none.
+    let saved_path = config.state_dir.join("channels.json");
+    let mut start_list = config.channels.clone();
+    match &config.channels_seed {
+        Some(seed) => {
+            start_list = channel::initial(seed, start_list, Channels::load_saved(&saved_path));
+        }
+        None => {
+            let saved: Vec<String> = std::fs::read(config.state_dir.join("sources.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+            for (i, c) in start_list
+                .iter_mut()
+                .filter(|c| c.direction == channel::Direction::Input)
+                .enumerate()
+            {
+                if c.source.is_empty() {
+                    c.source = saved.get(i).cloned().unwrap_or_default();
+                }
+            }
+        }
+    }
+    let config = Arc::new(config);
+    let channels = Channels::new(
+        api.clone(),
+        ndi.clone(),
+        config.clone(),
+        shared.clone(),
+        node.clone(),
+    );
+    for c in &start_list {
+        if let Err(e) = channels.start(c) {
+            shared.stop.store(true, Ordering::Relaxed);
+            channels.join_all();
+            return abort(&config, EX_UNAVAILABLE, format!("{}: {e}", c.key()));
+        }
+    }
+    tracing::info!(
+        "{} channel(s){}",
+        start_list.len(),
+        if config.channels_seed.is_some() {
+            ", channel API enabled"
+        } else {
+            ""
+        }
+    );
+
     let saved = nmos::load_connections(&connections_path);
     if !saved.is_empty() {
         for (_, key, reason) in node.restore(saved).await {
@@ -229,23 +250,6 @@ async fn run(config: Config) -> ExitCode {
         }
     };
 
-    let mut threads = Vec::new();
-    for (i, x) in inputs.into_iter().enumerate() {
-        threads.push(
-            std::thread::Builder::new()
-                .name(format!("in-{}", i + 1))
-                .spawn(move || x.run())
-                .expect("input thread"),
-        );
-    }
-    for (i, x) in outputs.into_iter().enumerate() {
-        threads.push(
-            std::thread::Builder::new()
-                .name(format!("out-{}", i + 1))
-                .spawn(move || x.run())
-                .expect("output thread"),
-        );
-    }
     api::spawn_cpu_sampler(shared.clone());
 
     let app = api::App {
@@ -254,7 +258,7 @@ async fn run(config: Config) -> ExitCode {
         ndi: ndi.clone(),
         node: node.clone(),
         started: Instant::now(),
-        sources_path,
+        channels: channels.clone(),
     };
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let web = tokio::spawn(async move {
@@ -278,12 +282,8 @@ async fn run(config: Config) -> ExitCode {
     let deadline = config.shutdown_timeout;
     let sequence = async {
         shared.stop.store(true, Ordering::Relaxed);
-        let _ = tokio::task::spawn_blocking(move || {
-            for t in threads {
-                let _ = t.join();
-            }
-        })
-        .await;
+        let ch = channels.clone();
+        let _ = tokio::task::spawn_blocking(move || ch.join_all()).await;
         node.shutdown(
             deadline
                 .saturating_sub(Duration::from_secs(1))

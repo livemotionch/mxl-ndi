@@ -1,16 +1,21 @@
 //! State shared between the I/O threads, the NMOS callbacks and the web API.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::Serialize;
 
+use crate::channel::{ChannelSpec, Direction};
 use crate::reader::Route;
 
 /// Status of an NDI input (NDI → MXL), refreshed by its thread.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct InputStatus {
     pub index: usize,
+    /// Channel id and NMOS label base
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
     pub source: String,
     /// no_source, connecting, ok, holding, no_signal, unsupported
     pub state: String,
@@ -85,6 +90,10 @@ pub struct InputStatus {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct OutputStatus {
     pub index: usize,
+    /// Channel id and NMOS label base
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
     pub name: String,
     pub address: String,
     pub connections: i32,
@@ -111,52 +120,147 @@ pub struct OutputStatus {
     pub audio_send_ms: f64,
 }
 
+/// One NDI input: its thread reads `source` and `enabled`; the API writes
+/// them. `stop` ends the thread (the channel was removed).
 pub struct InputSlot {
+    pub id: String,
+    /// NMOS / MXL flow key base (`in-<id>`)
+    pub key: String,
+    pub label: Mutex<String>,
     /// The source to connect to (changed by the API)
     pub source: Mutex<String>,
+    pub enabled: AtomicBool,
+    pub stop: AtomicBool,
     pub status: Mutex<InputStatus>,
 }
 
+impl InputSlot {
+    pub fn new(c: &ChannelSpec) -> Arc<InputSlot> {
+        Arc::new(InputSlot {
+            id: c.id.clone(),
+            key: c.key(),
+            label: Mutex::new(c.label.clone()),
+            source: Mutex::new(c.source.clone()),
+            enabled: AtomicBool::new(c.enabled),
+            stop: AtomicBool::new(false),
+            status: Mutex::new(InputStatus {
+                id: c.id.clone(),
+                label: c.label.clone(),
+                enabled: c.enabled,
+                ..Default::default()
+            }),
+        })
+    }
+
+    /// The source the input should be connected to now (none while disabled).
+    pub fn wanted(&self) -> String {
+        if self.enabled.load(Ordering::Relaxed) {
+            lock(&self.source).clone()
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn spec(&self) -> ChannelSpec {
+        ChannelSpec {
+            id: self.id.clone(),
+            label: lock(&self.label).clone(),
+            direction: Direction::Input,
+            enabled: self.enabled.load(Ordering::Relaxed),
+            source: lock(&self.source).clone(),
+            name: String::new(),
+        }
+    }
+}
+
+/// One NDI output: routes from IS-05, the NDI name from the API (the output
+/// thread re-creates its NDI sender when it changes).
 pub struct OutputSlot {
+    pub id: String,
+    /// NMOS key base (`out-<id>`)
+    pub key: String,
+    pub label: Mutex<String>,
+    pub name: Mutex<String>,
+    pub enabled: AtomicBool,
+    pub stop: AtomicBool,
     pub video_route: Mutex<Option<Route>>,
     pub audio_route: Mutex<Option<Route>>,
     pub revision: AtomicU64,
     pub status: Mutex<OutputStatus>,
 }
 
+impl OutputSlot {
+    pub fn new(c: &ChannelSpec) -> Arc<OutputSlot> {
+        Arc::new(OutputSlot {
+            id: c.id.clone(),
+            key: c.key(),
+            label: Mutex::new(c.label.clone()),
+            name: Mutex::new(c.name.clone()),
+            enabled: AtomicBool::new(c.enabled),
+            stop: AtomicBool::new(false),
+            video_route: Mutex::new(None),
+            audio_route: Mutex::new(None),
+            revision: AtomicU64::new(0),
+            status: Mutex::new(OutputStatus {
+                id: c.id.clone(),
+                label: c.label.clone(),
+                enabled: c.enabled,
+                ..Default::default()
+            }),
+        })
+    }
+
+    pub fn spec(&self) -> ChannelSpec {
+        ChannelSpec {
+            id: self.id.clone(),
+            label: lock(&self.label).clone(),
+            direction: Direction::Output,
+            enabled: self.enabled.load(Ordering::Relaxed),
+            source: String::new(),
+            name: lock(&self.name).clone(),
+        }
+    }
+}
+
 pub struct Shared {
     pub stop: AtomicBool,
-    pub inputs: Vec<InputSlot>,
-    pub outputs: Vec<OutputSlot>,
+    /// In channel order (status page, `PUT /api/inputs/<n>`)
+    pub inputs: RwLock<Vec<Arc<InputSlot>>>,
+    pub outputs: RwLock<Vec<Arc<OutputSlot>>>,
     /// Thread CPU (% of one core) by thread name, and the process total
     pub cpu: Mutex<(f64, Vec<(String, f64)>)>,
 }
 
 impl Shared {
-    pub fn new(sources: Vec<String>, outputs: usize) -> std::sync::Arc<Shared> {
-        std::sync::Arc::new(Shared {
+    pub fn new() -> Arc<Shared> {
+        Arc::new(Shared {
             stop: AtomicBool::new(false),
-            inputs: sources
-                .into_iter()
-                .map(|s| InputSlot {
-                    source: Mutex::new(s),
-                    status: Mutex::new(InputStatus::default()),
-                })
-                .collect(),
-            outputs: (0..outputs)
-                .map(|_| OutputSlot {
-                    video_route: Mutex::new(None),
-                    audio_route: Mutex::new(None),
-                    revision: AtomicU64::new(0),
-                    status: Mutex::new(OutputStatus::default()),
-                })
-                .collect(),
+            inputs: RwLock::new(Vec::new()),
+            outputs: RwLock::new(Vec::new()),
             cpu: Mutex::new((0.0, Vec::new())),
         })
     }
 
     pub fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn inputs(&self) -> Vec<Arc<InputSlot>> {
+        self.inputs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn outputs(&self) -> Vec<Arc<OutputSlot>> {
+        self.outputs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn output_by_key(&self, key: &str) -> Option<Arc<OutputSlot>> {
+        self.outputs().into_iter().find(|o| o.key == key)
     }
 }
 

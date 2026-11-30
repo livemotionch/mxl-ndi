@@ -41,21 +41,21 @@ use crate::config::{Config, LossMode, SyncMode};
 use crate::convert::{self, Planar};
 use crate::mxlio::{self, flowdef, Api, Clock, Instance, MxlError, RawWriter};
 use crate::ndi::{self, fourcc, Captured, NdiApi};
-use crate::state::{lock, Shared};
+use crate::state::{lock, InputSlot, Shared};
 
-pub fn video_flow_id(seed: &str, i: usize) -> uuid::Uuid {
-    mxl_nmos::ids::derive_id(seed, &format!("in-{}/video/mxl-flow", i + 1))
+/// MXL flow ids of the input with key `key` (`in-<id>`; `in-1` for the
+/// first of `NDI_INPUTS`, as before channels).
+pub fn video_flow_id(seed: &str, key: &str) -> uuid::Uuid {
+    mxl_nmos::ids::derive_id(seed, &format!("{key}/video/mxl-flow"))
 }
 
-pub fn audio_flow_id(seed: &str, i: usize) -> uuid::Uuid {
-    mxl_nmos::ids::derive_id(seed, &format!("in-{}/audio/mxl-flow", i + 1))
+pub fn audio_flow_id(seed: &str, key: &str) -> uuid::Uuid {
+    mxl_nmos::ids::derive_id(seed, &format!("{key}/audio/mxl-flow"))
 }
 
-pub fn labels(config: &Config, i: usize) -> (String, String) {
-    (
-        format!("{} In {} Video", config.label, i + 1),
-        format!("{} In {} Audio", config.label, i + 1),
-    )
+/// NMOS / flow labels of a label base: `<label> Video`, `<label> Audio`.
+pub fn labels(label: &str) -> (String, String) {
+    (format!("{label} Video"), format!("{label} Audio"))
 }
 
 const AUDIO_RATE: (u32, u32) = (48_000, 1);
@@ -114,7 +114,7 @@ struct Second {
 }
 
 pub struct Input {
-    i: usize,
+    slot: Arc<InputSlot>,
     config: Arc<Config>,
     shared: Arc<Shared>,
     ndi: NdiApi,
@@ -163,24 +163,25 @@ impl Input {
         domain: &Path,
         config: Arc<Config>,
         shared: Arc<Shared>,
-        i: usize,
+        slot: Arc<InputSlot>,
     ) -> Result<Input, String> {
         let inst = Instance::new(api, domain)?;
         let f = config.format;
-        let (vl, al) = labels(&config, i);
+        let label = lock(&slot.label).clone();
+        let (vl, al) = labels(&label);
         let vdef = flowdef::video(
-            video_flow_id(&config.seed, i),
+            video_flow_id(&config.seed, &slot.key),
             &vl,
-            &format!("NDI input {} (lm-mxl-ndi)", i + 1),
+            &format!("NDI input {label} (lm-mxl-ndi)"),
             &config.nmos_label,
             &f,
             false,
         );
         let (video, _) = inst.writer(&vdef).map_err(|e| format!("{vl}: {e}"))?;
         let adef = flowdef::audio(
-            audio_flow_id(&config.seed, i),
+            audio_flow_id(&config.seed, &slot.key),
             &al,
-            &format!("NDI input {} audio (lm-mxl-ndi)", i + 1),
+            &format!("NDI input {label} audio (lm-mxl-ndi)"),
             &config.nmos_label,
             config.audio_channels,
         );
@@ -189,14 +190,13 @@ impl Input {
         let mut black = vec![0u8; convert::v210_frame_bytes(w, h)];
         convert::v210_black(w, h, &mut black);
         {
-            let mut st = lock(&shared.inputs[i].status);
-            st.index = i + 1;
+            let mut st = lock(&slot.status);
             st.video_flow = video.id().to_string();
             st.audio_flow = audio.id().to_string();
             st.state = "no_source".into();
         }
         Ok(Input {
-            i,
+            slot,
             channels: config.audio_channels,
             rate: mxlio::rational(f.rate_n, f.rate_d),
             arate: mxlio::rational(AUDIO_RATE.0, AUDIO_RATE.1),
@@ -235,7 +235,8 @@ impl Input {
     }
 
     pub fn run(mut self) {
-        while !self.shared.stopping() {
+        while !self.shared.stopping() && !self.slot.stop.load(std::sync::atomic::Ordering::Relaxed)
+        {
             self.check_source();
             match self.config.in_sync {
                 SyncMode::Tai => self.tai_step(),
@@ -283,8 +284,7 @@ impl Input {
                     self.on_audio(&f);
                 }
                 Captured::Error => {
-                    lock(&self.shared.inputs[self.i].status).error =
-                        Some("NDI connection lost".into());
+                    lock(&self.slot.status).error = Some("NDI connection lost".into());
                 }
                 Captured::None | Captured::Other(_) => {}
             }
@@ -293,11 +293,11 @@ impl Input {
     }
 
     fn check_source(&mut self) {
-        let want = lock(&self.shared.inputs[self.i].source).clone();
+        let want = self.slot.wanted();
         if want == self.source {
             return;
         }
-        tracing::info!("in-{}: source {:?}", self.i + 1, want);
+        tracing::info!("{}: source {:?}", self.slot.key, want);
         self.receiver = None;
         self.source = want.clone();
         self.timing = None;
@@ -312,7 +312,7 @@ impl Input {
             self.last_frame = None;
         }
         {
-            let mut st = lock(&self.shared.inputs[self.i].status);
+            let mut st = lock(&self.slot.status);
             st.source = want.clone();
             st.error = None;
             st.sender = None;
@@ -336,7 +336,7 @@ impl Input {
         match ndi::Receiver::new(
             &self.ndi,
             &address,
-            &format!("{} In {}", self.config.label, self.i + 1),
+            &lock(&self.slot.label).clone(),
             self.config.in_color,
             self.config.in_bandwidth,
             self.config.in_sync == SyncMode::Framesync,
@@ -345,15 +345,15 @@ impl Input {
                 self.receiver = Some(r);
                 self.fs_next = self.clock.index_now(&self.rate) + 1;
             }
-            Err(e) => lock(&self.shared.inputs[self.i].status).error = Some(e),
+            Err(e) => lock(&self.slot.status).error = Some(e),
         }
     }
 
     fn set_error(&self, e: Option<String>) {
-        let mut st = lock(&self.shared.inputs[self.i].status);
+        let mut st = lock(&self.slot.status);
         if st.error != e {
             if let Some(e) = &e {
-                tracing::warn!("in-{}: {e}", self.i + 1);
+                tracing::warn!("{}: {e}", self.slot.key);
             }
             st.error = e;
         }
@@ -383,11 +383,11 @@ impl Input {
                     }
                 };
                 tracing::info!(
-                    "in-{}: placing frames by the sender's {}",
-                    self.i + 1,
+                    "{}: placing frames by the sender's {}",
+                    self.slot.key,
                     b.name()
                 );
-                lock(&self.shared.inputs[self.i].status).timing = Some(b.name().into());
+                lock(&self.slot.status).timing = Some(b.name().into());
                 self.time_base = Some(b);
                 b
             }
@@ -454,7 +454,7 @@ impl Input {
         }
         if resync {
             self.av_shift = None;
-            lock(&self.shared.inputs[self.i].status).resyncs += 1;
+            lock(&self.slot.status).resyncs += 1;
         }
         let d = self.timing.as_ref().unwrap().delay;
         if video && self.time_base != Some(TimeBase::Arrival) && transit.abs() < 10_000_000_000 {
@@ -468,7 +468,7 @@ impl Input {
 
     /// Note a video frame's format in the status.
     fn note_format(&self, f: &ndi::VideoFrame) {
-        let mut st = lock(&self.shared.inputs[self.i].status);
+        let mut st = lock(&self.slot.status);
         st.frames_received += 1;
         st.codec = Some(fourcc::name(f.fourcc));
         st.width = f.xres.max(0) as u32;
@@ -543,13 +543,13 @@ impl Input {
         self.sec.converts += 1;
         if !ok {
             self.have_held = false;
-            lock(&self.shared.inputs[self.i].status).state = "unsupported".into();
+            lock(&self.slot.status).state = "unsupported".into();
             return false;
         }
-        if lock(&self.shared.inputs[self.i].status).error.is_some() {
+        if lock(&self.slot.status).error.is_some() {
             self.set_error(None);
         }
-        lock(&self.shared.inputs[self.i].status).scaled = scaled;
+        lock(&self.slot.status).scaled = scaled;
         true
     }
 
@@ -561,7 +561,7 @@ impl Input {
             return;
         }
         let Some(ts) = self.sender_time(f.timecode, f.timestamp, arrival) else {
-            lock(&self.shared.inputs[self.i].status).stale += 1;
+            lock(&self.slot.status).stale += 1;
             return;
         };
         let target = self.map(ts, arrival, true);
@@ -574,12 +574,12 @@ impl Input {
                 t.delay += (now_idx as i64 - j as i64) * self.period as i64;
             }
             self.av_shift = None;
-            lock(&self.shared.inputs[self.i].status).resyncs += 1;
+            lock(&self.slot.status).resyncs += 1;
             j = now_idx;
         }
         if j <= self.last_written {
             // A second frame for a grain already written, or too late.
-            lock(&self.shared.inputs[self.i].status).dropped += 1;
+            lock(&self.slot.status).dropped += 1;
             return;
         }
         if !self.convert(f) {
@@ -590,7 +590,7 @@ impl Input {
         if self.last_written > 0 && j > self.last_written + 1 && j - self.last_written <= 3 {
             for k in self.last_written + 1..j {
                 self.write_video(k, false);
-                lock(&self.shared.inputs[self.i].status).repeated += 1;
+                lock(&self.slot.status).repeated += 1;
             }
         }
         self.have_held = true;
@@ -613,7 +613,7 @@ impl Input {
             self.sec.latency_sum += lat;
             self.sec.latency_n += 1;
         }
-        lock(&self.shared.inputs[self.i].status).state = "ok".into();
+        lock(&self.slot.status).state = "ok".into();
     }
 
     fn write_video(&mut self, index: u64, black: bool) {
@@ -625,7 +625,7 @@ impl Input {
             Ok(()) => {
                 self.last_written = index;
                 self.sec.grains += 1;
-                let mut st = lock(&self.shared.inputs[self.i].status);
+                let mut st = lock(&self.slot.status);
                 st.grains_written += 1;
                 if black {
                     st.black += 1;
@@ -637,7 +637,7 @@ impl Input {
 
     /// Note an audio frame's format; false: not 48 kHz FLTP.
     fn note_audio(&self, f: &ndi::AudioFrame) -> bool {
-        let mut st = lock(&self.shared.inputs[self.i].status);
+        let mut st = lock(&self.slot.status);
         st.audio_frames += 1;
         st.audio_rate = f.sample_rate.max(0) as u32;
         st.audio_channels = f.no_channels.max(0) as u32;
@@ -684,7 +684,7 @@ impl Input {
             Some(next) if (s0 as i64 - next as i64).abs() <= slip => next,
             Some(next) if s0 > next && s0 - next < 48_000 => {
                 // A gap: silence up to the new position.
-                lock(&self.shared.inputs[self.i].status).audio_resyncs += 1;
+                lock(&self.slot.status).audio_resyncs += 1;
                 if !self.write_silence(next, (s0 - next) as usize) {
                     return;
                 }
@@ -693,7 +693,7 @@ impl Input {
             Some(next) if s0 < next => {
                 // Before what is written (MXL writes only forward): the
                 // part after it, if any.
-                lock(&self.shared.inputs[self.i].status).audio_resyncs += 1;
+                lock(&self.slot.status).audio_resyncs += 1;
                 if next - s0 >= n as u64 {
                     return;
                 }
@@ -702,7 +702,7 @@ impl Input {
             }
             Some(_) => {
                 // Far ahead (more than a second): start there.
-                lock(&self.shared.inputs[self.i].status).audio_resyncs += 1;
+                lock(&self.slot.status).audio_resyncs += 1;
                 s0
             }
             None => s0,
@@ -762,11 +762,14 @@ impl Input {
     /// (`FlowInvalid`) is surfaced, since that needs the writer rebuilt.
     fn audio_write_failed(&mut self, at: u64, count: usize, e: MxlError) {
         self.next_sample = None;
-        lock(&self.shared.inputs[self.i].status).audio_resyncs += 1;
+        lock(&self.slot.status).audio_resyncs += 1;
         if e == MxlError::FlowInvalid {
             self.set_error(Some(format!("audio flow invalid at {at}+{count}")));
         } else {
-            tracing::debug!("in-{}: audio write at {at}+{count}: {e}; resync", self.i + 1);
+            tracing::debug!(
+                "{}: audio write at {at}+{count}: {e}; resync",
+                self.slot.key
+            );
         }
     }
 
@@ -816,8 +819,7 @@ impl Input {
                 let src_period = 1e7 * f.frame_rate_d as f64 / f.frame_rate_n as f64;
                 let gap = (f.timecode - last_tc) as f64 / src_period;
                 if gap > 1.5 && gap < 1000.0 {
-                    lock(&self.shared.inputs[self.i].status).dropped +=
-                        (gap.round() as u64).saturating_sub(1);
+                    lock(&self.slot.status).dropped += (gap.round() as u64).saturating_sub(1);
                 }
             }
             self.fs_last = Some(id);
@@ -829,7 +831,7 @@ impl Input {
                 } else {
                     TimeBase::Timestamp
                 });
-                lock(&self.shared.inputs[self.i].status).timing = Some("framesync".into());
+                lock(&self.slot.status).timing = Some("framesync".into());
             }
             if !self.convert(&f) {
                 return;
@@ -838,7 +840,7 @@ impl Input {
             self.last_frame = Some(Instant::now());
         } else {
             // The frame-sync repeated its last frame.
-            lock(&self.shared.inputs[self.i].status).repeated += 1;
+            lock(&self.slot.status).repeated += 1;
             if !self.have_held {
                 return;
             }
@@ -867,7 +869,7 @@ impl Input {
             }
         }
         self.write_video(k, false);
-        let mut st = lock(&self.shared.inputs[self.i].status);
+        let mut st = lock(&self.slot.status);
         st.state = if new
             || self
                 .last_frame
@@ -908,7 +910,7 @@ impl Input {
         let ch = self.channels as i32;
         let a = r.fs_audio(48_000, ch, count as i32);
         let f = a.f;
-        lock(&self.shared.inputs[self.i].status).fs_audio_queue = r.fs_audio_queue_depth();
+        lock(&self.slot.status).fs_audio_queue = r.fs_audio_queue_depth();
         if !self.note_audio(&f) || f.no_samples as usize != count {
             return;
         }
@@ -949,7 +951,7 @@ impl Input {
             done += c;
         }
         self.next_sample = Some(start + count as u64);
-        lock(&self.shared.inputs[self.i].status).audio_silence += 1;
+        lock(&self.slot.status).audio_silence += 1;
         true
     }
 
@@ -975,7 +977,7 @@ impl Input {
                     .last_frame
                     .is_some_and(|t| t.elapsed() < self.config.in_hold);
             self.write_video(k, !hold);
-            let mut st = lock(&self.shared.inputs[self.i].status);
+            let mut st = lock(&self.slot.status);
             if hold {
                 st.repeated += 1;
                 if self
@@ -1020,7 +1022,7 @@ impl Input {
             .receiver
             .as_ref()
             .map(|r| (r.performance(), r.queue(), r.connections()));
-        let mut st = lock(&self.shared.inputs[self.i].status);
+        let mut st = lock(&self.slot.status);
         st.fps_in = s.frames_in as f64 / secs;
         st.fps_out = s.grains as f64 / secs;
         st.convert_ms = if s.converts > 0 {

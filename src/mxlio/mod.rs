@@ -131,6 +131,12 @@ impl Instance {
         }))
     }
 
+    /// Deletes the domain's flows no reader or writer holds any more (a
+    /// removed channel's flows).
+    pub fn garbage_collect(&self) -> Result<(), MxlError> {
+        check(unsafe { self.api.garbage_collect_flows(self.raw) })
+    }
+
     /// The flow definition (JSON) of a flow in this domain.
     pub fn flow_def(&self, flow: Uuid) -> Result<String, MxlError> {
         let id = CString::new(flow.to_string()).unwrap();

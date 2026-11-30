@@ -60,16 +60,17 @@ async function tick() {
   document.getElementById('meta').textContent =
     `${s.label} · ${s.format} · v${s.version} · NDI ${esc(s.ndi.version.split(' ').pop())} · sync ${esc(s.settings.in_sync)} · CPU ${f(s.cpu_percent, 0)}% of a core · NMOS ${s.nmos.registered ? 'registered' : 'not registered'} · up ${s.uptime_s} s`;
   const it = document.getElementById('inputs');
-  if (!it.dataset.built || it.rows.length - 1 !== s.inputs.length) {
-    it.innerHTML = '<tr><th>#</th><th>Source</th><th>State</th><th>Format</th><th>fps in / out</th><th>Dropped / repeated / black</th><th>Latency (transit)</th><th>Timing</th><th>Capture / convert</th><th>SDK dropped</th><th>Audio</th><th>Resyncs</th></tr>' +
+  const ids = s.inputs.map(i => i.id).join('\n');
+  if (it.dataset.ids !== ids) {
+    it.innerHTML = '<tr><th>Input</th><th>Source</th><th>State</th><th>Format</th><th>fps in / out</th><th>Dropped / repeated / black</th><th>Latency (transit)</th><th>Timing</th><th>Capture / convert</th><th>SDK dropped</th><th>Audio</th><th>Resyncs</th></tr>' +
       s.inputs.map(i => `<tr id="in-${i.index}"></tr>`).join('');
-    it.dataset.built = 1;
+    it.dataset.ids = ids;
   }
   for (const i of s.inputs) {
     const row = document.getElementById('in-' + i.index);
     const keep = editing.has(i.index) ? document.getElementById('src-' + i.index)?.value : i.source;
     const fmt = i.codec ? `${esc(i.codec)} ${i.width}×${i.height} @ ${esc(i.frame_rate)}${i.interlaced ? ' i' : ''}${i.scaled ? ' (scaled)' : ''}` : '–';
-    row.innerHTML = `<td>${i.index}</td>
+    row.innerHTML = `<td>${esc(i.label || i.index)}</td>
       <td><input type="text" list="sources" id="src-${i.index}" value="${esc(keep)}" onfocus="editing.add(${i.index}); sources()">
           <button onclick="setSource(${i.index})">Set</button><div class="small">${esc(i.sender ?? '')}</div></td>
       <td><span class="s ${esc(i.state)}">${esc(i.state)}</span>${i.error ? `<div class="err">${esc(i.error)}</div>` : ''}</td>
@@ -84,8 +85,8 @@ async function tick() {
       <td>${i.resyncs} / ${i.audio_resyncs}</td>`;
   }
   document.getElementById('outputs').innerHTML =
-    '<tr><th>#</th><th>NDI source</th><th>Conn.</th><th>Video route</th><th>Audio route</th><th>State</th><th>fps</th><th>Late / held / black / skipped</th><th>Convert / send (video, audio)</th><th>Audio gaps</th></tr>' +
-    s.outputs.map(o => `<tr><td>${o.index}</td><td>${esc(o.address || o.name)}</td><td>${o.connections}</td>
+    '<tr><th>Output</th><th>NDI source</th><th>Conn.</th><th>Video route</th><th>Audio route</th><th>State</th><th>fps</th><th>Late / held / black / skipped</th><th>Convert / send (video, audio)</th><th>Audio gaps</th></tr>' +
+    s.outputs.map(o => `<tr><td>${esc(o.label || o.index)}</td><td>${esc(o.address || o.name)}</td><td>${o.connections}</td>
       <td>${route(o.video_route)}</td><td>${route(o.audio_route)}<div class="small">${esc(o.audio_state)}</div></td>
       <td><span class="s ${esc(o.state)}">${esc(o.state)}</span>${o.error ? `<div class="err">${esc(o.error)}</div>` : ''}</td>
       <td>${f(o.fps)}</td><td>${o.late} / ${o.held} / ${o.black} / ${o.skipped}</td>

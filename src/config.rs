@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
+use crate::channel::{self, ChannelSpec, Direction};
 use crate::mxlio::flowdef::VideoFormat;
 
 /// What an NDI input writes while its source is gone.
@@ -40,23 +41,14 @@ pub enum OutPixel {
 }
 
 #[derive(Debug, Clone)]
-pub struct InputConfig {
-    /// NDI source (`HOST (Name)`, `ndi://ip:port` or `HOST (Name)@ip:port`);
-    /// empty: not connected
-    pub source: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct OutputConfig {
-    /// NDI source name (the address becomes `HOST (name)`)
-    pub name: String,
-}
-
-#[derive(Debug, Clone)]
 pub struct Config {
     pub format: VideoFormat,
-    pub inputs: Vec<InputConfig>,
-    pub outputs: Vec<OutputConfig>,
+    /// The NDI inputs and outputs at start (`NDI_CHANNELS_JSON`, else
+    /// `NDI_INPUTS` / `NDI_OUTPUTS` as channels `1`, `2`, …)
+    pub channels: Vec<ChannelSpec>,
+    /// `NDI_CHANNELS_JSON` as given (channel mode); `None`: the numbered
+    /// inputs/outputs of `NDI_INPUTS` / `NDI_OUTPUTS`
+    pub channels_seed: Option<String>,
     /// Prefix of every NMOS label of this instance (`NDI` → `NDI In 1 Video`)
     pub label: String,
     pub nmos_label: String,
@@ -145,28 +137,52 @@ impl Config {
         );
         let seed = var("NMOS_SEED").unwrap_or_else(|| "lm-mxl-ndi".into());
         let output_domain_id = mxl_nmos::ids::derive_id(&seed, "mxl-output-domain");
-        let n_in = ranged("NDI_INPUTS", 1, 0, 32)?;
-        let n_out = ranged("NDI_OUTPUTS", 1, 0, 32)?;
-        if n_in + n_out == 0 {
-            return Err("NDI_INPUTS and NDI_OUTPUTS are both 0".into());
-        }
         let label = var("NDI_LABEL_PREFIX").unwrap_or_else(|| "NDI".into());
-        let inputs = (1..=n_in)
-            .map(|i| InputConfig {
-                source: var(&format!("NDI_IN{i}_SOURCE")).unwrap_or_default(),
-            })
-            .collect();
-        let outputs = (1..=n_out)
-            .map(|i| OutputConfig {
-                name: var(&format!("NDI_OUT{i}_NAME"))
-                    .unwrap_or_else(|| format!("{label} Out {i}")),
-            })
-            .collect::<Vec<_>>();
-        for (i, a) in outputs.iter().enumerate() {
-            if outputs[..i].iter().any(|b| b.name == a.name) {
-                return Err(format!("NDI_OUT{}_NAME {:?} is used twice", i + 1, a.name));
+        let channels_seed = var("NDI_CHANNELS_JSON");
+        let channels = match &channels_seed {
+            Some(json) => {
+                channel::parse_list(json).map_err(|e| format!("NDI_CHANNELS_JSON: {e}"))?
             }
-        }
+            None => {
+                let n_in = ranged("NDI_INPUTS", 1, 0, 32)?;
+                let n_out = ranged("NDI_OUTPUTS", 1, 0, 32)?;
+                if n_in + n_out == 0 {
+                    return Err("NDI_INPUTS and NDI_OUTPUTS are both 0 (set NDI_CHANNELS_JSON to start without channels)".into());
+                }
+                let mut list: Vec<ChannelSpec> = (1..=n_in)
+                    .map(|i| ChannelSpec {
+                        id: i.to_string(),
+                        label: format!("{label} In {i}"),
+                        direction: Direction::Input,
+                        enabled: true,
+                        source: var(&format!("NDI_IN{i}_SOURCE")).unwrap_or_default(),
+                        name: String::new(),
+                    })
+                    .collect();
+                list.extend((1..=n_out).map(|i| {
+                    ChannelSpec {
+                        id: i.to_string(),
+                        label: format!("{label} Out {i}"),
+                        direction: Direction::Output,
+                        enabled: true,
+                        source: String::new(),
+                        name: var(&format!("NDI_OUT{i}_NAME"))
+                            .unwrap_or_else(|| format!("{label} Out {i}")),
+                    }
+                }));
+                // Input and output ids may be equal here (keys differ).
+                for (i, a) in list.iter().enumerate() {
+                    if a.direction == Direction::Output
+                        && list[..i]
+                            .iter()
+                            .any(|b| b.direction == Direction::Output && b.name == a.name)
+                    {
+                        return Err(format!("NDI_OUT{}_NAME {:?} is used twice", a.id, a.name));
+                    }
+                }
+                list
+            }
+        };
         let in_loss = match var("NDI_IN_LOSS").as_deref() {
             None | Some("hold") => LossMode::Hold,
             Some("black") => LossMode::Black,
@@ -211,8 +227,8 @@ impl Config {
         let state_dir = PathBuf::from(var("NDI_STATE_DIR").unwrap_or_else(|| "/config".into()));
         Ok(Config {
             format,
-            inputs,
-            outputs,
+            channels,
+            channels_seed,
             nmos_label: var("NMOS_LABEL").unwrap_or_else(|| "NDI bridge".into()),
             label,
             nmos_port: parse("NMOS_PORT", 3335)?,

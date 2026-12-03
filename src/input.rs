@@ -6,21 +6,31 @@
 //! Two ways to put frames on the MXL grain clock (`NDI_IN_SYNC`):
 //!
 //! `tai` (default), the OMT bridge's placement. NDI frames carry two times:
-//! the `timecode` the sender sets (this bridge's outputs put the grain's TAI
-//! time there) and the `timestamp` the sending SDK sets to the UTC time the
-//! frame was submitted. An input uses the timecode when it is a plausible
-//! TAI time, else the timestamp (+ the TAI−UTC offset), else the arrival. At
-//! the first frame it picks a delay `D` = arrival − sender time, plus
-//! `NDI_IN_DELAY_MS`. A video frame of sender time `ts` is written to the
-//! grain whose period holds `ts + D`, and audio samples to the sample index
-//! of `ts + D`. So video and audio keep the sync they had at the sender, and
-//! arrival jitter doesn't move frames between grains. A sender with another
-//! rate or a free-running clock comes out frame-synchronised: two frames for
-//! one grain → the later one is dropped; a grain without a frame → the last
-//! one is repeated. `D` is picked again (a resync) when frames keep coming a
-//! grain later than their mapping, or when a delay that puts frames a grain
-//! earlier would have fitted every frame of the last two seconds (latency
-//! trim), or the source clock jumps.
+//! the `timecode` the sender sets and the `timestamp` the sending SDK sets
+//! to the UTC time the frame was submitted. An input uses, in this order:
+//! the timecode when it is a plausible TAI time (this bridge's outputs put
+//! the grain's TAI time there); the timecode when it is a plausible UTC time
+//! (`timecode-utc`: what the SDK synthesises for a sender that leaves it to
+//! the SDK, frame times at an even cadence); the timestamp (+ the TAI−UTC
+//! offset); the arrival. Video frame times are smoothed by a phase/period
+//! loop (`placement::Smoother`): submit times jitter by a few ms, and placed
+//! raw, a sender near a grain edge judders (a drop and a repeat every few
+//! frames). At the first frame the input picks a delay `D` = arrival −
+//! sender time, plus `NDI_IN_DELAY_MS`; once the loop has settled it moves
+//! `D` by up to half a period so frames sit on their grain's time, half a
+//! period from either edge. A video frame of (smoothed) sender time `ts` is
+//! written to the grain nearest `ts + D` (`placement::Placer`, which keeps a
+//! sender at the house rate on its grain until it is a quarter grain past the
+//! edge), and audio samples to the sample index of `ts + D`. So video and
+//! audio keep the sync they had at the sender, and neither arrival nor
+//! timestamp jitter moves frames between grains. A sender with another rate
+//! or a free-running clock comes out frame-synchronised: two frames for one
+//! grain → the later one is dropped; a grain without a frame → the last one
+//! is repeated (one clean event each time the drift reaches an edge). `D` is
+//! picked again (a resync) when frames keep coming a grain later than their
+//! mapping or the source clock jumps, and shortened by whole periods when
+//! every frame of the last two seconds would have fitted a period earlier
+//! (latency trim).
 //!
 //! `framesync`: NDI's own frame-sync (`NDIlib_framesync_*`, a time-base
 //! corrector with dynamic audio resampling). Once per grain, just after its
@@ -41,6 +51,7 @@ use crate::config::{Config, LossMode, SyncMode};
 use crate::convert::{self, Planar};
 use crate::mxlio::{self, flowdef, Api, Clock, Instance, MxlError, RawWriter};
 use crate::ndi::{self, fourcc, Captured, NdiApi};
+use crate::placement::{Placer, Smoother};
 use crate::state::{lock, InputSlot, Shared};
 
 /// MXL flow ids of the input with key `key` (`in-<id>`; `in-1` for the
@@ -71,6 +82,8 @@ const FS_PULL_OFFSET_NS: u64 = 1_000_000;
 enum TimeBase {
     /// NDI timecode carrying TAI (this bridge's outputs)
     Timecode,
+    /// NDI timecode carrying UTC (synthesised by the sending SDK)
+    TimecodeUtc,
     /// The sending SDK's submit time (UTC → TAI)
     Timestamp,
     /// No usable sender time: the arrival
@@ -81,6 +94,7 @@ impl TimeBase {
     fn name(self) -> &'static str {
         match self {
             TimeBase::Timecode => "timecode",
+            TimeBase::TimecodeUtc => "timecode-utc",
             TimeBase::Timestamp => "timestamp",
             TimeBase::Arrival => "arrival",
         }
@@ -90,6 +104,8 @@ impl TimeBase {
 struct Timing {
     /// TAI ns − sender ns
     delay: i64,
+    /// The delay was moved so frames sit on their grain's time
+    centred: bool,
     /// Consecutive frames more than a grain later than their mapping
     late_run: u32,
     /// Largest transit in the current trim window, and the window's start
@@ -139,6 +155,8 @@ pub struct Input {
     /// Frames seen without a plausible TAI timecode, time base undecided
     undecided: u32,
     timing: Option<Timing>,
+    smoother: Smoother,
+    placer: Placer,
     tai_offset_ns: i64,
     last_written: u64,
     last_frame: Option<Instant>,
@@ -219,6 +237,8 @@ impl Input {
             time_base: None,
             undecided: 0,
             timing: None,
+            smoother: Smoother::default(),
+            placer: Placer::default(),
             tai_offset_ns: mxl_nmos::clock::tai_utc_offset_secs() * 1_000_000_000,
             last_written: 0,
             last_frame: None,
@@ -301,6 +321,8 @@ impl Input {
         self.receiver = None;
         self.source = want.clone();
         self.timing = None;
+        self.smoother.reset();
+        self.placer.reset();
         self.time_base = None;
         self.undecided = 0;
         self.next_sample = None;
@@ -365,12 +387,15 @@ impl Input {
     /// such a frame neither decides the time base nor is written.
     fn sender_time(&mut self, timecode: i64, timestamp: i64, arrival: u64) -> Option<i64> {
         let tc_age = timecode.saturating_mul(100).saturating_sub(arrival as i64);
+        let tc_utc_age = tc_age.saturating_add(self.tai_offset_ns);
         let tc_set = timecode != ndi::TIMECODE_SYNTHESIZE && timecode > 0;
         let base = match self.time_base {
             Some(b) => b,
             None => {
                 let b = if tc_set && tc_age.abs() < TAI_PLAUSIBLE_NS {
                     TimeBase::Timecode
+                } else if tc_set && tc_utc_age.abs() < TAI_PLAUSIBLE_NS {
+                    TimeBase::TimecodeUtc
                 } else {
                     self.undecided += 1;
                     if self.undecided < 10 {
@@ -396,6 +421,8 @@ impl Input {
             // A stale frame (more than a second old): not for any grain.
             TimeBase::Timecode if tc_age < -1_000_000_000 => None,
             TimeBase::Timecode => Some(timecode.saturating_mul(100)),
+            TimeBase::TimecodeUtc if tc_utc_age < -1_000_000_000 => None,
+            TimeBase::TimecodeUtc => Some(timecode.saturating_mul(100) + self.tai_offset_ns),
             TimeBase::Timestamp if timestamp != ndi::TIMESTAMP_UNDEFINED => {
                 Some(timestamp.saturating_mul(100) + self.tai_offset_ns)
             }
@@ -413,6 +440,7 @@ impl Input {
             None => {
                 self.timing = Some(Timing {
                     delay: transit + extra,
+                    centred: false,
                     late_run: 0,
                     win_max: transit,
                     win_start: Instant::now(),
@@ -423,11 +451,13 @@ impl Input {
                 // The source clock jumped (or restarted): place again now.
                 if late.abs() > 4 * p {
                     t.delay = transit + extra;
+                    t.centred = false;
                     resync = true;
                 } else if late > p {
                     t.late_run += 1;
                     if t.late_run >= 3 {
                         t.delay = transit + extra;
+                        t.centred = false;
                         t.late_run = 0;
                         resync = true;
                     }
@@ -437,13 +467,12 @@ impl Input {
                 t.win_max = t.win_max.max(transit);
                 if t.win_start.elapsed().as_secs() >= 2 {
                     // Trim when the slowest frame of the window would still
-                    // land in time with a delay that puts this frame a
-                    // grain earlier (a delay picked in a startup burst).
-                    let shorter = t.win_max + extra;
-                    if shorter < t.delay
-                        && (ts_ns + shorter).div_euclid(p) < (ts_ns + t.delay).div_euclid(p)
-                    {
-                        t.delay = shorter;
+                    // have landed in time a period (or more) earlier (a
+                    // delay picked in a startup burst). Whole periods: the
+                    // frames stay centred on their grains.
+                    let slack = t.delay - (t.win_max + extra);
+                    if slack >= p {
+                        t.delay -= slack.div_euclid(p) * p;
                         resync = true;
                     }
                     t.win_max = transit;
@@ -464,6 +493,14 @@ impl Input {
             self.sec.transit_max = self.sec.transit_max.max(ms);
         }
         (ts_ns + d).max(0) as u64
+    }
+
+    /// A TAI time's position on the grain clock in grains: `j.0` is grain
+    /// `j`'s time.
+    fn position(&self, t: u64) -> f64 {
+        let j = self.clock.time_to_index(&self.rate, t);
+        let tj = self.clock.index_to_time(&self.rate, j) as i64;
+        j as f64 + (t as i64 - tj) as f64 / self.period as f64
     }
 
     /// Note a video frame's format in the status.
@@ -560,12 +597,32 @@ impl Input {
         if f.p_data.is_null() || f.xres <= 0 || f.yres <= 0 {
             return;
         }
-        let Some(ts) = self.sender_time(f.timecode, f.timestamp, arrival) else {
+        let Some(raw) = self.sender_time(f.timecode, f.timestamp, arrival) else {
             lock(&self.slot.status).stale += 1;
             return;
         };
-        let target = self.map(ts, arrival, true);
-        let mut j = self.clock.time_to_index(&self.rate, target);
+        let nominal = if f.frame_rate_n > 0 && f.frame_rate_d > 0 {
+            1e9 * f.frame_rate_d as f64 / f.frame_rate_n as f64
+        } else {
+            self.period as f64
+        };
+        let ts = self.smoother.update(raw, nominal);
+        let mut target = self.map(ts, arrival, true);
+        let interval = nominal / self.period as f64;
+        if self.smoother.settled() && self.timing.as_ref().is_some_and(|t| !t.centred) {
+            // Frames on the time of the grain they go to, half a period
+            // from the edges.
+            let pos = self.position(target);
+            let shift = ((self.placer.peek(pos, interval) as f64 - pos) * self.period as f64)
+                .round() as i64;
+            if let Some(t) = &mut self.timing {
+                t.delay += shift;
+                t.centred = true;
+                target = (ts + t.delay).max(0) as u64;
+            }
+            self.av_shift = None;
+        }
+        let mut j = self.placer.place(self.position(target), interval);
         let now_idx = self.clock.index_now(&self.rate);
         if j + 3 < now_idx || j > now_idx + 3 {
             // Mapping far off (a delay picked from a stalled first frame):
@@ -574,6 +631,7 @@ impl Input {
                 t.delay += (now_idx as i64 - j as i64) * self.period as i64;
             }
             self.av_shift = None;
+            self.placer.reset();
             lock(&self.slot.status).resyncs += 1;
             j = now_idx;
         }
@@ -1043,6 +1101,7 @@ impl Input {
             st.transit_max_ms = None;
         }
         st.latency_ms = (s.latency_n > 0).then(|| s.latency_sum / s.latency_n as f64);
+        st.ts_jitter_ms = self.smoother.jitter_ms();
         if let Some(((_total, dropped), q, conns)) = perf {
             st.ndi_dropped_video = dropped.video_frames;
             st.ndi_dropped_audio = dropped.audio_frames;

@@ -75,18 +75,27 @@ height (bob). Audio must be 48 kHz; channels beyond `AUDIO_CHANNELS` are
 dropped, missing ones silent.
 
 **Timing (NDI in, `NDI_IN_SYNC=tai`, default).** NDI frames carry the sender's
-`timecode` (this bridge's outputs put the grain's TAI time there) and the
-`timestamp` the sending SDK sets to the UTC time of submission. An input
-places frames by the timecode when it is a plausible TAI time, else by the
-timestamp (+ the TAI−UTC offset), else by arrival. At the first frame it picks
-a delay `D` = arrival − sender time + `NDI_IN_DELAY_MS`; a frame of sender
-time `ts` goes to the grain whose period holds `ts + D`, its audio to the
-sample index of `ts + D`. So A/V keep the sync they had at the sender and
-network jitter doesn't move frames between grains. `D` is picked again (a
-*resync*) when frames keep arriving a grain late, when a 2 s window shows it
-could be a grain shorter, or when the sender's clock jumps. A new connection
-to an idle sender first gets that sender's last frame, seconds old: it is
-skipped (`stale`) and doesn't decide the time base.
+`timecode` and the `timestamp` the sending SDK sets to the UTC time of
+submission. An input places frames by the timecode when it is a plausible TAI
+time (this bridge's outputs put the grain's TAI time there), else by the
+timecode when it is a plausible UTC time (`timecode-utc`: what the SDK
+synthesises for senders that leave it to the SDK, an even cadence), else by
+the timestamp (+ the TAI−UTC offset), else by arrival. Video frame times are
+smoothed (a phase/period loop, `src/placement.rs`): submit timestamps jitter
+by a few ms, and placed raw, a sender whose frames sit near a grain edge
+judders (a drop and a repeat every few frames). At the first frame the input
+picks a delay `D` = arrival − sender time + `NDI_IN_DELAY_MS`; once the loop
+settled (16 frames) it moves `D` by up to half a period so frames sit on their
+grain's time. A frame of sender time `ts` goes to the grain nearest `ts + D`
+(a sender at the house rate stays on its grain until a quarter grain past the
+edge, so drift gives one clean drop or repeat), its audio to the sample index
+of `ts + D`. So A/V keep the sync they had at the sender and neither network
+nor timestamp jitter moves frames between grains. `D` is picked again (a
+*resync*) when frames keep arriving a grain late or the sender's clock jumps,
+and shortened by whole periods when a 2 s window shows it could be. The status
+shows the sender's timestamp jitter (`ts_jitter_ms`). A new connection to an
+idle sender first gets that sender's last frame, seconds old: it is skipped
+(`stale`) and doesn't decide the time base.
 
 **Timing (`NDI_IN_SYNC=framesync`).** NDI's own frame-sync
 (`NDIlib_framesync_*`: a time-base corrector with dynamic audio resampling)

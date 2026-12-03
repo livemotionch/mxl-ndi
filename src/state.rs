@@ -63,6 +63,9 @@ pub struct InputStatus {
     /// MXL grain time − the sender's timestamp: the delay this input adds
     /// from the sender's frame time to the grain it writes
     pub latency_ms: Option<f64>,
+    /// Mean deviation of the sender's video frame times from its cadence
+    /// (ms): timestamp jitter the input smooths out
+    pub ts_jitter_ms: Option<f64>,
     /// Time to convert a frame to v210 (ms, last second)
     pub convert_ms: f64,
     /// Time `NDIlib_recv_capture_v3` took for a video frame already queued

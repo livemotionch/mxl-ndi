@@ -204,6 +204,7 @@ async fn metrics(State(app): State<App>) -> Response {
             ("capture_ms", st.capture_ms),
             ("latency_ms", st.latency_ms.unwrap_or(f64::NAN)),
             ("transit_ms", st.transit_ms.unwrap_or(f64::NAN)),
+            ("ts_jitter_ms", st.ts_jitter_ms.unwrap_or(f64::NAN)),
         ] {
             let _ = writeln!(m, "lm_mxl_ndi_in_{k}{{{l}}} {v}");
         }

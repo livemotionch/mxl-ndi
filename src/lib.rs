@@ -12,6 +12,7 @@ pub mod mxlio;
 pub mod ndi;
 pub mod nmos;
 pub mod output;
+pub mod placement;
 pub mod reader;
 #[cfg(target_arch = "x86_64")]
 pub mod simd;

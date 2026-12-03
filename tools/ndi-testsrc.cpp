@@ -4,13 +4,15 @@
 //
 //   ndi-testsrc [--name N] [--size WxH] [--rate N/D] [--bits 8|16]
 //               [--channels C] [--frames F] [--no-audio] [--yuv file.uyvy]
+//               [--no-timecode]
 //
 // Picture: 75% colour bars (BT.709, limited range) over the top two thirds,
 // a grey ramp below, and a white vertical bar moving one step per frame.
 // --yuv: a raw UYVY picture of --size instead (8-bit), with the moving bar.
 // Audio: a 1 kHz sine at the SMPTE reference level (+/-1.0 is -20 dBFS, so
 // 0.1 is -40 dBFS), FLTP 48 kHz, one block per frame. The SDK clocks the
-// video (clock_video = true); timecodes are synthesised.
+// video (clock_video = true); timecodes are synthesised (--no-timecode: 0,
+// so a receiver places frames by the SDK's submit timestamps).
 #include <Processing.NDI.Lib.h>
 
 #include <cmath>
@@ -28,7 +30,7 @@ int main(int argc, char** argv) {
     std::string name = "Test";
     int w = 1920, h = 1080, rn = 50, rd = 1, bits = 8, channels = 2;
     long frames = 0;
-    bool audio = true;
+    bool audio = true, timecode = true;
     std::string yuv;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -40,6 +42,7 @@ int main(int argc, char** argv) {
         else if (a == "--channels") channels = std::atoi(next());
         else if (a == "--frames") frames = std::atol(next());
         else if (a == "--no-audio") audio = false;
+        else if (a == "--no-timecode") timecode = false;
         else if (a == "--yuv") yuv = next();
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
@@ -100,6 +103,7 @@ int main(int argc, char** argv) {
     v.frame_format_type = NDIlib_frame_format_type_progressive;
     v.line_stride_in_bytes = stride;
     v.p_data = frame.data();
+    if (!timecode) v.timecode = 0;
 
     std::vector<float> pcm;
     double phase = 0, samples_acc = 0;
@@ -128,6 +132,7 @@ int main(int argc, char** argv) {
             a.FourCC = NDIlib_FourCC_audio_type_FLTP;
             a.p_data = (uint8_t*)pcm.data();
             a.channel_stride_in_bytes = count * (int)sizeof(float);
+            if (!timecode) a.timecode = 0;
             NDIlib_send_send_audio_v3(s, &a);
         }
         if (n % (rn / rd * 10 + 1) == 0) {

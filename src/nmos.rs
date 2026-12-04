@@ -12,7 +12,7 @@ use std::sync::Arc;
 use mxl_nmos::{
     media_types, ActiveConnection, Component, Device, Flow, Format, MxlDomain, Node,
     NodeImplementation, Rational, Receiver, ReceiverCaps, ResourceType, Role, Sender, Source,
-    StagedConnection,
+    StagedConnection, Tags,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -102,8 +102,17 @@ pub fn build(config: &Config, shared: Arc<Shared>, connections: PathBuf) -> Resu
     let implementation = NodeImplementation::new(move |activation| {
         let shared = shared.clone();
         Box::pin(async move {
-            if activation.role != Role::Receiver {
-                return Ok(());
+            if activation.role == Role::Sender {
+                return match shared.discovered.get() {
+                    Some(d) if crate::discovered::is_key(&activation.key) => {
+                        let d = d.clone();
+                        tokio::task::spawn_blocking(move || d.activate(&activation))
+                            .await
+                            .map_err(|e| mxl_nmos::Rejected(e.to_string()))?
+                            .map_err(mxl_nmos::Rejected)
+                    }
+                    _ => Ok(()),
+                };
             }
             let Some(base) = activation
                 .key
@@ -162,20 +171,138 @@ pub fn build(config: &Config, shared: Arc<Shared>, connections: PathBuf) -> Resu
 /// on its MXL flows. Called again with a new label, it replaces the
 /// documents (same IDs).
 pub fn add_input(node: &Node, config: &Config, slot: &InputSlot) -> Result<(), String> {
+    let label = lock(&slot.label).clone();
+    add_senders(
+        node,
+        config,
+        &slot.key,
+        &label,
+        &format!("NDI input {label}"),
+        &Tags::new(),
+    )?;
+    activate_sender(
+        node,
+        config,
+        &format!("{}-video", slot.key),
+        input::video_flow_id(&config.seed, &slot.key),
+    )
+    .and_then(|_| {
+        activate_sender(
+            node,
+            config,
+            &format!("{}-audio", slot.key),
+            input::audio_flow_id(&config.seed, &slot.key),
+        )
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// NMOS tags of a discovered source's Senders: the source it is (the key a
+/// controller groups by), its name and host, and whether discovery lost it.
+pub const TAG_SOURCE: &str = "urn:x-livemotion:source";
+pub const TAG_NAME: &str = "urn:x-livemotion:source-name";
+pub const TAG_HOST: &str = "urn:x-livemotion:source-host";
+pub const TAG_OFFLINE: &str = "urn:x-livemotion:offline";
+
+/// The tags of discovered source `name` (`HOST (Name)`).
+pub fn discovered_tags(name: &str, offline: bool) -> Tags {
+    let (host, short) = crate::discovered::split_name(name);
+    let mut t = Tags::new();
+    t.insert(TAG_SOURCE.into(), vec![name.to_string()]);
+    t.insert(TAG_NAME.into(), vec![short.to_string()]);
+    if !host.is_empty() {
+        t.insert(TAG_HOST.into(), vec![host.to_string()]);
+    }
+    if offline {
+        t.insert(TAG_OFFLINE.into(), vec!["true".into()]);
+    }
+    t
+}
+
+/// The Senders of a discovered source (key `src-…`), off until a controller
+/// enables them (IS-05 `master_enable`): their MXL flow ids are staged, the
+/// flows are only made when enabled. Called again (offline changes), it
+/// replaces the documents and keeps the connection state.
+pub fn add_discovered(
+    node: &Node,
+    config: &Config,
+    key: &str,
+    name: &str,
+    offline: bool,
+) -> Result<(), String> {
+    let fresh = node.active(Role::Sender, &format!("{key}-video")).is_none();
+    add_senders(
+        node,
+        config,
+        key,
+        name,
+        &format!("NDI source {name}"),
+        &discovered_tags(name, offline),
+    )?;
+    if fresh {
+        for (k, flow) in [
+            (
+                format!("{key}-video"),
+                input::video_flow_id(&config.seed, key),
+            ),
+            (
+                format!("{key}-audio"),
+                input::audio_flow_id(&config.seed, key),
+            ),
+        ] {
+            let r = node
+                .set_staged(
+                    Role::Sender,
+                    &k,
+                    StagedConnection {
+                        master_enable: false,
+                        peer_id: None,
+                        mxl_domain_id: Some(config.output_domain_id).into(),
+                        mxl_flow_id: Some(flow).into(),
+                    },
+                )
+                .and_then(|_| {
+                    node.set_active(
+                        Role::Sender,
+                        &k,
+                        ActiveConnection {
+                            master_enable: false,
+                            peer_id: None,
+                            mxl_domain_id: Some(config.output_domain_id),
+                            mxl_flow_id: Some(flow),
+                        },
+                    )
+                });
+            r.map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// A video and an audio Source, Flow and Sender with key base `key`, labels
+/// `<label> Video` / `<label> Audio`, group hint `<label>:Video|Audio`, and
+/// `tags` on each Sender.
+fn add_senders(
+    node: &Node,
+    config: &Config,
+    key: &str,
+    label: &str,
+    what: &str,
+    tags: &Tags,
+) -> Result<(), String> {
     let err = |e: mxl_nmos::Error| e.to_string();
     let f = &config.format;
-    let label = lock(&slot.label).clone();
-    let (vl, al) = input::labels(&label);
+    let (vl, al) = input::labels(label);
     // Video
-    let key = format!("{}-video", slot.key);
-    let mut source = Source::video(&key, DEVICE);
+    let k = format!("{key}-video");
+    let mut source = Source::video(&k, DEVICE);
     source.label = vl.clone();
     source.grain_rate = Some(Rational::new(f.rate_n, f.rate_d));
-    mxl_nmos::add_group_hint(&mut source.tags, &label, "Video");
+    mxl_nmos::add_group_hint(&mut source.tags, label, "Video");
     node.insert_source(source).map_err(err)?;
     let mut flow = Flow::video(
-        &key,
-        &key,
+        &k,
+        &k,
         DEVICE,
         media_types::VIDEO_V210,
         Rational::new(f.rate_n, f.rate_d),
@@ -184,46 +311,44 @@ pub fn add_input(node: &Node, config: &Config, slot: &InputSlot) -> Result<(), S
         Component::ycbcr_422(f.width, f.height, 10),
     );
     flow.label = vl.clone();
-    mxl_nmos::add_group_hint(&mut flow.tags, &label, "Video");
+    mxl_nmos::add_group_hint(&mut flow.tags, label, "Video");
     node.insert_flow(flow).map_err(err)?;
-    let flow_id = input::video_flow_id(&config.seed, &slot.key);
-    let mut sender = Sender::mxl(&key, &key, DEVICE);
+    let mut sender = Sender::mxl(&k, &k, DEVICE);
     sender.label = vl.clone();
-    sender.description = format!("NDI input {label}: video");
+    sender.description = format!("{what}: video");
     sender.mxl_domain_id = Some(config.output_domain_id);
-    sender.mxl_flow_id = Some(flow_id);
-    mxl_nmos::add_group_hint(&mut sender.tags, &label, "Video");
+    sender.mxl_flow_id = Some(input::video_flow_id(&config.seed, key));
+    sender.tags = tags.clone();
+    mxl_nmos::add_group_hint(&mut sender.tags, label, "Video");
     node.insert_sender(sender).map_err(err)?;
-    activate_sender(node, config, &key, flow_id).map_err(err)?;
     // Audio
-    let key = format!("{}-audio", slot.key);
+    let k = format!("{key}-audio");
     let channels: Vec<mxl_nmos::Channel> = (0..config.audio_channels)
         .map(|c| mxl_nmos::Channel::new(format!("Ch {}", c + 1)))
         .collect();
-    let mut source = Source::audio(&key, DEVICE, channels);
+    let mut source = Source::audio(&k, DEVICE, channels);
     source.label = al.clone();
-    mxl_nmos::add_group_hint(&mut source.tags, &label, "Audio");
+    mxl_nmos::add_group_hint(&mut source.tags, label, "Audio");
     node.insert_source(source).map_err(err)?;
     let mut flow = Flow::audio(
-        &key,
-        &key,
+        &k,
+        &k,
         DEVICE,
         media_types::AUDIO_FLOAT32,
         Rational::new(48_000, 1),
         Some(32),
     );
     flow.label = al.clone();
-    mxl_nmos::add_group_hint(&mut flow.tags, &label, "Audio");
+    mxl_nmos::add_group_hint(&mut flow.tags, label, "Audio");
     node.insert_flow(flow).map_err(err)?;
-    let flow_id = input::audio_flow_id(&config.seed, &slot.key);
-    let mut sender = Sender::mxl(&key, &key, DEVICE);
+    let mut sender = Sender::mxl(&k, &k, DEVICE);
     sender.label = al.clone();
-    sender.description = format!("NDI input {label}: audio");
+    sender.description = format!("{what}: audio");
     sender.mxl_domain_id = Some(config.output_domain_id);
-    sender.mxl_flow_id = Some(flow_id);
-    mxl_nmos::add_group_hint(&mut sender.tags, &label, "Audio");
-    node.insert_sender(sender).map_err(err)?;
-    activate_sender(node, config, &key, flow_id).map_err(err)
+    sender.mxl_flow_id = Some(input::audio_flow_id(&config.seed, key));
+    sender.tags = tags.clone();
+    mxl_nmos::add_group_hint(&mut sender.tags, label, "Audio");
+    node.insert_sender(sender).map_err(err)
 }
 
 /// Removes an input's Senders, Flows and Sources.

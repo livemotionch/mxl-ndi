@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use lm_mxl_ndi::channels::Channels;
 use lm_mxl_ndi::config::Config;
+use lm_mxl_ndi::discovered::Discovered;
 use lm_mxl_ndi::mxlio::{self, domain};
 use lm_mxl_ndi::state::Shared;
 use lm_mxl_ndi::{api, channel, ndi, nmos};
@@ -228,6 +229,23 @@ async fn run(config: Config) -> ExitCode {
         }
     );
 
+    // Discovered sources: the ones enabled at the last run are registered
+    // before the saved connections are restored, so they come back enabled.
+    let discovered = if config.discovered.enabled {
+        let d = Discovered::new(
+            api.clone(),
+            ndi.clone(),
+            config.clone(),
+            shared.clone(),
+            node.clone(),
+        );
+        let _ = shared.discovered.set(d.clone());
+        d.load_saved();
+        Some(d)
+    } else {
+        None
+    };
+
     let saved = nmos::load_connections(&connections_path);
     if !saved.is_empty() {
         for (_, key, reason) in node.restore(saved).await {
@@ -251,6 +269,21 @@ async fn run(config: Config) -> ExitCode {
     };
 
     api::spawn_cpu_sampler(shared.clone());
+    let discovery_thread = match &discovered {
+        Some(d) => match d.spawn() {
+            Ok(t) => {
+                tracing::info!(
+                    "discovered sources: on (at most {}, {} received at once; exclude {:?})",
+                    config.discovered.max,
+                    config.discovered.max_running,
+                    config.discovered.exclude
+                );
+                Some(t)
+            }
+            Err(e) => return abort(&config, EX_UNAVAILABLE, format!("discovery thread: {e}")),
+        },
+        None => None,
+    };
 
     let app = api::App {
         config: config.clone(),
@@ -283,7 +316,17 @@ async fn run(config: Config) -> ExitCode {
     let sequence = async {
         shared.stop.store(true, Ordering::Relaxed);
         let ch = channels.clone();
-        let _ = tokio::task::spawn_blocking(move || ch.join_all()).await;
+        let d = discovered.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            ch.join_all();
+            if let Some(t) = discovery_thread {
+                let _ = t.join();
+            }
+            if let Some(d) = d {
+                d.join_all();
+            }
+        })
+        .await;
         node.shutdown(
             deadline
                 .saturating_sub(Duration::from_secs(1))

@@ -183,6 +183,47 @@ the SDK uses its TCP connection per stream.
   different JSON (the container was re-created with a newer list) wins over
   it.
 
+## Discovered sources
+
+With `NDI_DISCOVERED=true` (0.3.0) every NDI source discovery finds is
+offered in NMOS without being received: a video and an audio Sender per
+source (`HOST (Name) Video` / `Audio`, group hint `HOST (Name):Video|Audio`),
+**off** (IS-05 `master_enable: false`) and without MXL flows. A controller
+that routes one first enables its Sender (`PATCH …/single/senders/{id}/staged`
+`{"master_enable": true, "activation": {"mode": "activate_immediate"}}`; the
+livemixer orchestrator does this by itself); only then does the bridge make
+the flows, connect and convert. When neither Sender is enabled any more, the
+input keeps running for `NDI_DISCOVERED_LINGER_S` (a quick re-take does not
+reconnect), then stops and its flows go.
+
+- NMOS keys `src-<12 hex>` derive from the NDI name: a source keeps its IDs
+  when it goes away and comes back, and across restarts.
+- Sender tags: `urn:x-livemotion:source` (the full NDI name, one per source),
+  `urn:x-livemotion:source-name` (the name in brackets),
+  `urn:x-livemotion:source-host` (the machine) and
+  `urn:x-livemotion:offline` (`true`) while discovery has lost it.
+- A source discovery no longer lists for `NDI_DISCOVERED_GRACE_S` is removed
+  — **unless one of its Senders is enabled**. Then it stays, tagged offline,
+  its input writes black and silence like any input whose source is gone,
+  and it reconnects by itself when the source is back: what is routed to it
+  stays routed.
+- The enabled ones are saved (`NDI_STATE_DIR/discovered.json`) and
+  registered again at start, before the saved IS-05 connections are
+  restored: they come back enabled after a restart even before discovery
+  has found them.
+- Left out: the bridge's own outputs and names matching
+  `NDI_DISCOVERED_EXCLUDE`. At most `NDI_DISCOVERED_MAX` sources are offered
+  and `NDI_DISCOVERED_RUNNING_MAX` received at once (an enable beyond that
+  is refused with IS-05 500).
+- `GET /api/v1/discovered` → `{enabled, sources: [{key, name, host,
+  short_name, online, enabled, running, input}]}` (`input`: the status of a
+  running one, as `/api/status` inputs); also `discovered` in
+  `/api/status`. Metrics of running ones carry `input="discovered"`, `id` =
+  the key and `source` = the NDI name; `lm_mxl_ndi_discovered_running`.
+
+Configured inputs (channels) are not affected: they run all the time, as
+before.
+
 ## Configuration
 
 | Variable | Default | |
@@ -219,6 +260,12 @@ the SDK uses its TCP connection per stream.
 | `MXL_HISTORY_MS` | 200 | Ring length of a new output domain |
 | `MXL_CLEANUP_ON_EXIT` | false | Remove the output domain on exit |
 | `NDI_STATE_DIR` | `/config` | Sources and IS-05 connections, kept across restarts |
+| `NDI_DISCOVERED` | false | Offer every discovered source, received only while enabled (see [Discovered sources](#discovered-sources)) |
+| `NDI_DISCOVERED_EXCLUDE` | – | `*` globs on the full NDI name (`HOST (Name)`, case-insensitive) left out, comma separated |
+| `NDI_DISCOVERED_MAX` | 256 | Most sources offered |
+| `NDI_DISCOVERED_RUNNING_MAX` | 32 | Most discovered sources received at once |
+| `NDI_DISCOVERED_GRACE_S` | 30 | A source gone this long is removed (an enabled one stays, offline) |
+| `NDI_DISCOVERED_LINGER_S` | 10 | A disabled source keeps running this long |
 
 Exit codes: 0, 75 (port, libmxl or the NDI runtime unavailable), 78
 (configuration), 143 (SIGTERM).

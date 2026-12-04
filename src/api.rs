@@ -24,7 +24,7 @@ use serde_json::json;
 use crate::channels::{ChannelError, Channels};
 use crate::config::Config;
 use crate::ndi::NdiApi;
-use crate::state::{lock, Shared};
+use crate::state::{lock, InputStatus, Shared};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const UI: &str = include_str!(env!("NDI_UI_HTML"));
@@ -44,6 +44,7 @@ pub fn router(app: App) -> Router {
         .route("/", get(|| async { Html(UI) }))
         .route("/api/status", get(status))
         .route("/api/sources", get(sources))
+        .route("/api/v1/discovered", get(discovered))
         .route("/api/inputs/{n}", put(set_input))
         .route("/api/v1/channels", get(channels_list).post(channel_create))
         .route(
@@ -92,7 +93,16 @@ async fn status(State(app): State<App>) -> Json<serde_json::Value> {
         "threads": threads,
         "inputs": inputs,
         "outputs": outputs,
+        "discovered": app.shared.discovered.get().map(|d| d.list()),
     }))
+}
+
+/// The discovered sources (`NDI_DISCOVERED`): `{enabled, sources: [...]}`.
+async fn discovered(State(app): State<App>) -> Json<serde_json::Value> {
+    Json(match app.shared.discovered.get() {
+        Some(d) => json!({"enabled": true, "sources": d.list()}),
+        None => json!({"enabled": false, "sources": []}),
+    })
 }
 
 async fn sources(State(app): State<App>) -> Json<serde_json::Value> {
@@ -188,9 +198,37 @@ async fn metrics(State(app): State<App>) -> Response {
         m,
         "# TYPE lm_mxl_ndi_cpu_percent gauge\nlm_mxl_ndi_cpu_percent {cpu:.1}"
     );
-    for s in app.shared.inputs() {
-        let st = lock(&s.status).clone();
-        let l = format!("input=\"{}\",id=\"{}\"", st.index, st.id);
+    let mut ins: Vec<(String, InputStatus)> = app
+        .shared
+        .inputs()
+        .iter()
+        .map(|s| {
+            let st = lock(&s.status).clone();
+            (format!("input=\"{}\",id=\"{}\"", st.index, st.id), st)
+        })
+        .collect();
+    if let Some(d) = app.shared.discovered.get() {
+        ins.extend(d.running().into_iter().map(|st| {
+            (
+                format!(
+                    "input=\"discovered\",id=\"{}\",source=\"{}\"",
+                    st.id,
+                    st.source.replace('\\', "\\\\").replace('"', "\\\"")
+                ),
+                st,
+            )
+        }));
+    }
+    let _ = writeln!(
+        m,
+        "# TYPE lm_mxl_ndi_discovered_running gauge\nlm_mxl_ndi_discovered_running {}",
+        app.shared
+            .discovered
+            .get()
+            .map(|d| d.running().len())
+            .unwrap_or(0)
+    );
+    for (l, st) in ins {
         for (k, v) in [
             ("frames_received_total", st.frames_received as f64),
             ("grains_written_total", st.grains_written as f64),

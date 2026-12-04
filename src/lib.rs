@@ -7,6 +7,7 @@ pub mod channel;
 pub mod channels;
 pub mod config;
 pub mod convert;
+pub mod discovered;
 pub mod input;
 pub mod mxlio;
 pub mod ndi;

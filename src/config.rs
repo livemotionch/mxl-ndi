@@ -92,7 +92,45 @@ pub struct Config {
     /// Write `ndi-config.v1.json` from the settings above (false: leave a
     /// mounted file alone)
     pub ndi_config_write: bool,
+    /// Discovered sources (`NDI_DISCOVERED`): every NDI source found gets a
+    /// video and an audio Sender, off until a controller enables one
+    /// (IS-05 `master_enable`); only then is it received and converted
+    pub discovered: Discovered,
     pub log_level: String,
+}
+
+/// Settings of the discovered sources (`NDI_DISCOVERED*`).
+#[derive(Debug, Clone)]
+pub struct Discovered {
+    pub enabled: bool,
+    /// `*` globs on the full NDI name (`HOST (Name)`) that are left out
+    pub exclude: Vec<String>,
+    /// Most sources registered at once
+    pub max: usize,
+    /// Most of them received at once
+    pub max_running: usize,
+    /// A source discovery no longer lists is removed after this (an
+    /// enabled one stays, marked offline)
+    pub grace: Duration,
+    /// A disabled source keeps running this long (a quick re-take does not
+    /// reconnect)
+    pub linger: Duration,
+    /// How often the source list is read
+    pub interval: Duration,
+}
+
+impl Default for Discovered {
+    fn default() -> Self {
+        Discovered {
+            enabled: false,
+            exclude: Vec::new(),
+            max: 256,
+            max_running: 32,
+            grace: Duration::from_secs(30),
+            linger: Duration::from_secs(10),
+            interval: Duration::from_secs(2),
+        }
+    }
 }
 
 fn var(name: &str) -> Option<String> {
@@ -260,6 +298,22 @@ impl Config {
             ndi_extra_ips: var("NDI_EXTRA_IPS"),
             ndi_groups: var("NDI_GROUPS"),
             ndi_config_write: boolean("NDI_CONFIG_WRITE", true)?,
+            discovered: Discovered {
+                enabled: boolean("NDI_DISCOVERED", false)?,
+                exclude: var("NDI_DISCOVERED_EXCLUDE")
+                    .map(|v| {
+                        v.split(',')
+                            .map(|p| p.trim().to_string())
+                            .filter(|p| !p.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                max: ranged("NDI_DISCOVERED_MAX", 256, 1, 4096)?,
+                max_running: ranged("NDI_DISCOVERED_RUNNING_MAX", 32, 1, 256)?,
+                grace: Duration::from_secs(parse("NDI_DISCOVERED_GRACE_S", 30)?),
+                linger: Duration::from_secs(parse("NDI_DISCOVERED_LINGER_S", 10)?),
+                interval: Duration::from_secs(2),
+            },
             log_level: var("LOG_LEVEL").unwrap_or_else(|| "info".into()),
         })
     }

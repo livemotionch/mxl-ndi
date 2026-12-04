@@ -1,7 +1,7 @@
 //! State shared between the I/O threads, the NMOS callbacks and the web API.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde::Serialize;
 
@@ -164,6 +164,26 @@ impl InputSlot {
         }
     }
 
+    /// The input of a discovered source: key `src-…`, its NDI name as id,
+    /// label and source.
+    pub fn discovered(key: &str, name: &str) -> Arc<InputSlot> {
+        Arc::new(InputSlot {
+            id: key.to_string(),
+            key: key.to_string(),
+            label: Mutex::new(name.to_string()),
+            source: Mutex::new(name.to_string()),
+            enabled: AtomicBool::new(true),
+            stop: AtomicBool::new(false),
+            status: Mutex::new(InputStatus {
+                id: key.to_string(),
+                label: name.to_string(),
+                enabled: true,
+                source: name.to_string(),
+                ..Default::default()
+            }),
+        })
+    }
+
     pub fn spec(&self) -> ChannelSpec {
         ChannelSpec {
             id: self.id.clone(),
@@ -232,6 +252,8 @@ pub struct Shared {
     pub outputs: RwLock<Vec<Arc<OutputSlot>>>,
     /// Thread CPU (% of one core) by thread name, and the process total
     pub cpu: Mutex<(f64, Vec<(String, f64)>)>,
+    /// The discovered sources (`NDI_DISCOVERED`), set once at start
+    pub discovered: OnceLock<Arc<crate::discovered::Discovered>>,
 }
 
 impl Shared {
@@ -241,6 +263,7 @@ impl Shared {
             inputs: RwLock::new(Vec::new()),
             outputs: RwLock::new(Vec::new()),
             cpu: Mutex::new((0.0, Vec::new())),
+            discovered: OnceLock::new(),
         })
     }
 

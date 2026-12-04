@@ -42,11 +42,19 @@
 //! Loss: grains nobody wrote are filled one grain late (half a period of
 //! slack) with the last frame for `NDI_IN_HOLD_MS` (`NDI_IN_LOSS=hold`),
 //! then black; audio is silence when none came for 100 ms.
+//!
+//! A/V delays (`crate::av`, the channel's `av`): everything above decides
+//! a grain's or sample's "natural" index as without delays; the delay lines
+//! write natural grain `k` as grain `k + frames` (and sample `s` as
+//! `s + samples`) once the natural index reaches it, so the path is stamped
+//! that much later. Changed live: one held frame or a skip, a few ms of
+//! silence or a skip of audio, on the changed path only.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::av::{AudioLine, AvDelay, VideoLine, VideoOut};
 use crate::config::{Config, LossMode, SyncMode};
 use crate::convert::{self, Planar};
 use crate::mxlio::{self, flowdef, Api, Clock, Instance, MxlError, RawWriter};
@@ -170,6 +178,10 @@ pub struct Input {
     fs_next: u64,
     fs_last: Option<(i64, i64)>,
     fs_audio: Vec<f32>,
+    /// A/V delays applied, and their delay lines
+    av: AvDelay,
+    vline: VideoLine,
+    aline: AudioLine,
     sec: Second,
     sec_start: Instant,
 }
@@ -213,9 +225,10 @@ impl Input {
             st.audio_flow = audio.id().to_string();
             st.state = "no_source".into();
         }
+        let channels = config.audio_channels;
         Ok(Input {
             slot,
-            channels: config.audio_channels,
+            channels,
             rate: mxlio::rational(f.rate_n, f.rate_d),
             arate: mxlio::rational(AUDIO_RATE.0, AUDIO_RATE.1),
             period: f.frame_ns(),
@@ -249,6 +262,9 @@ impl Input {
             fs_next: 0,
             fs_last: None,
             fs_audio: Vec::new(),
+            av: AvDelay::default(),
+            vline: VideoLine::default(),
+            aline: AudioLine::new(channels),
             sec: Second::default(),
             sec_start: Instant::now(),
         })
@@ -258,6 +274,7 @@ impl Input {
         while !self.shared.stopping() && !self.slot.stop.load(std::sync::atomic::Ordering::Relaxed)
         {
             self.check_source();
+            self.check_av();
             match self.config.in_sync {
                 SyncMode::Tai => self.tai_step(),
                 SyncMode::Framesync => self.fs_step(),
@@ -369,6 +386,28 @@ impl Input {
             }
             Err(e) => lock(&self.slot.status).error = Some(e),
         }
+    }
+
+    /// Applies the channel's A/V delays when they changed.
+    fn check_av(&mut self) {
+        let want = *lock(&self.slot.av);
+        if want == self.av {
+            return;
+        }
+        let f = self.config.format;
+        let a = want.applied(f.rate_n, f.rate_d);
+        tracing::info!(
+            "{}: A/V delay video {} frames ({} ms), audio {} samples ({} ms)",
+            self.slot.key,
+            a.video_frames,
+            a.video_ms,
+            a.audio_samples,
+            a.audio_ms
+        );
+        self.vline.set_frames(a.video_frames);
+        self.aline.set_samples(a.audio_samples);
+        self.av = want;
+        *lock(&self.slot.av_applied) = want;
     }
 
     fn set_error(&self, e: Option<String>) {
@@ -674,22 +713,50 @@ impl Input {
         lock(&self.slot.status).state = "ok".into();
     }
 
+    /// Natural grain `index`: the held frame or black, through the video
+    /// delay line (written at once without a delay).
     fn write_video(&mut self, index: u64, black: bool) {
-        let src = if black { &self.black } else { &self.held };
-        match self.video.write_grain(index, |p| {
-            let n = p.len().min(src.len());
-            p[..n].copy_from_slice(&src[..n]);
-        }) {
-            Ok(()) => {
-                self.last_written = index;
-                self.sec.grains += 1;
-                let mut st = lock(&self.slot.status);
-                st.grains_written += 1;
-                if black {
-                    st.black += 1;
+        let content = if black {
+            None
+        } else {
+            Some(self.held.as_slice())
+        };
+        let direct = self.vline.frames() == 0 && self.vline.queued() == 0;
+        let video = &mut self.video;
+        let blk = &self.black;
+        let (mut wrote, mut blacks, mut failed_now) = (0u64, 0u64, false);
+        let mut err = None;
+        let dropped = self.vline.push(index, content, |o| {
+            let (g, src, is_black) = match o {
+                VideoOut::Frame(g, b) => (g, b, false),
+                VideoOut::Black(g) => (g, blk.as_slice(), true),
+            };
+            match video.write_grain(g, |p| {
+                let n = p.len().min(src.len());
+                p[..n].copy_from_slice(&src[..n]);
+            }) {
+                Ok(()) => {
+                    wrote += 1;
+                    blacks += is_black as u64;
+                }
+                Err(e) => {
+                    failed_now |= direct;
+                    err = Some(format!("MXL video write {g}: {e}"));
                 }
             }
-            Err(e) => self.set_error(Some(format!("MXL video write {index}: {e}"))),
+        });
+        if !failed_now {
+            self.last_written = index;
+        }
+        self.sec.grains += wrote;
+        {
+            let mut st = lock(&self.slot.status);
+            st.grains_written += wrote;
+            st.black += blacks;
+            st.dropped += dropped;
+        }
+        if err.is_some() {
+            self.set_error(err);
         }
     }
 
@@ -782,32 +849,49 @@ impl Input {
         if count == 0 {
             return;
         }
+        let get = |c: usize, i: usize| {
+            if c < ch {
+                data.get(c * stride + skip + i).copied().unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        };
+        if self.push_audio(start, count, get) {
+            self.next_sample = Some(start + count as u64);
+            self.last_audio = Some(Instant::now());
+        }
+    }
+
+    /// Natural samples `[start, start + count)` through the audio delay
+    /// line into the flow. False: a write failed (resync done).
+    fn push_audio(&mut self, start: u64, count: usize, get: impl Fn(usize, usize) -> f32) -> bool {
         let channels = self.channels;
-        let r = self
-            .audio
-            .write_samples(start + count as u64, count, |slices| {
+        let audio = &mut self.audio;
+        let mut err = None;
+        let ok = self.aline.push(start, count, get, |at, n, f| {
+            let r = audio.write_samples(at + n as u64, n, |slices| {
                 for (c, (a, b)) in slices.iter_mut().enumerate().take(channels) {
-                    let src: &[f32] = if c < ch {
-                        &data[c * stride + skip..c * stride + skip + count]
-                    } else {
-                        &[]
-                    };
                     let la = a.len();
                     for (k, v) in a.iter_mut().enumerate() {
-                        *v = src.get(k).copied().unwrap_or(0.0);
+                        *v = f(c, k);
                     }
                     for (k, v) in b.iter_mut().enumerate() {
-                        *v = src.get(la + k).copied().unwrap_or(0.0);
+                        *v = f(c, la + k);
                     }
                 }
             });
-        match r {
-            Ok(()) => {
-                self.next_sample = Some(start + count as u64);
-                self.last_audio = Some(Instant::now());
+            match r {
+                Ok(()) => true,
+                Err(e) => {
+                    err = Some((at, n, e));
+                    false
+                }
             }
-            Err(e) => self.audio_write_failed(start, count, e),
+        });
+        if let Some((at, n, e)) = err {
+            self.audio_write_failed(at, n, e);
         }
+        ok
     }
 
     /// An audio sample write was rejected by MXL — the target index fell
@@ -996,14 +1080,7 @@ impl Input {
         let mut done = 0usize;
         while done < count {
             let c = (count - done).min(1920);
-            let end = start + (done + c) as u64;
-            if let Err(e) = self.audio.write_samples(end, c, |slices| {
-                for (a, b) in slices.iter_mut() {
-                    a.fill(0.0);
-                    b.fill(0.0);
-                }
-            }) {
-                self.audio_write_failed(start + done as u64, c, e);
+            if !self.push_audio(start + done as u64, c, |_, _| 0.0) {
                 return false;
             }
             done += c;

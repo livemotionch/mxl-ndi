@@ -3,6 +3,7 @@
 //! Vizrt NDI AB (https://ndi.video/).
 
 pub mod api;
+pub mod av;
 pub mod channel;
 pub mod channels;
 pub mod config;

@@ -195,6 +195,7 @@ impl Config {
                         enabled: true,
                         source: var(&format!("NDI_IN{i}_SOURCE")).unwrap_or_default(),
                         name: String::new(),
+                        av: Default::default(),
                     })
                     .collect();
                 list.extend((1..=n_out).map(|i| {
@@ -206,6 +207,7 @@ impl Config {
                         source: String::new(),
                         name: var(&format!("NDI_OUT{i}_NAME"))
                             .unwrap_or_else(|| format!("{label} Out {i}")),
+                        av: Default::default(),
                     }
                 }));
                 // Input and output ids may be equal here (keys differ).

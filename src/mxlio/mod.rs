@@ -180,6 +180,7 @@ impl Instance {
             instance: self.clone(),
             raw,
             channels: unsafe { info.__bindgen_anon_1.continuous.channelCount } as usize,
+            buffer_length: unsafe { info.__bindgen_anon_1.continuous.bufferLength } as u64,
             rate: info.common.grainRate,
         })
     }
@@ -280,6 +281,17 @@ impl VideoReader {
                 .flow_reader_get_runtime_info(self.raw, &mut info)
         })?;
         Ok(info.headIndex)
+    }
+
+    /// Grains in the flow's ring (its history).
+    pub fn grain_count(&self) -> Result<u64, MxlError> {
+        let mut info: FlowConfigInfo = unsafe { std::mem::zeroed() };
+        check(unsafe {
+            self.instance
+                .api
+                .flow_reader_get_config_info(self.raw, &mut info)
+        })?;
+        Ok(unsafe { info.__bindgen_anon_1.discrete.grainCount } as u64)
     }
 
     pub fn grain_rate(&self) -> Result<Rational, MxlError> {
@@ -447,6 +459,8 @@ pub struct AudioReader {
     instance: Arc<Instance>,
     raw: FlowReader,
     pub channels: usize,
+    /// Samples per channel ring (half of it is readable history)
+    pub buffer_length: u64,
     pub rate: Rational,
 }
 

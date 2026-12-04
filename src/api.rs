@@ -6,6 +6,9 @@
 //! - `GET|POST /api/v1/channels`, `GET|PUT|DELETE /api/v1/channels/{id}`:
 //!   NDI inputs and outputs as channels (`crate::channel`); changes need
 //!   `NDI_CHANNELS_JSON` mode (else 409)
+//! - `GET /api/v1/av`, `PUT /api/v1/av/{id}` `{"video_delay_ms", "audio_delay_ms"}`:
+//!   A/V delays per channel (`crate::av`; the stack's A/V sync contract v1),
+//!   applied live; 404 unknown channel, 422 invalid or too deep
 //! - `GET /livez`, `/readyz`, `/metrics`
 //!
 //! Unauthenticated, like the other mxl-stack functions: keep it on a
@@ -51,6 +54,8 @@ pub fn router(app: App) -> Router {
             "/api/v1/channels/{id}",
             get(channel_get).put(channel_update).delete(channel_delete),
         )
+        .route("/api/v1/av", get(av_list))
+        .route("/api/v1/av/{id}", put(av_set))
         .route("/livez", get(|| async { "ok" }))
         .route("/readyz", get(|| async { "ok" }))
         .route("/metrics", get(metrics))
@@ -190,6 +195,28 @@ async fn channel_delete(State(app): State<App>, Path(id): Path<String>) -> Respo
     }
 }
 
+async fn av_list(State(app): State<App>) -> Json<serde_json::Value> {
+    Json(app.channels.av_list())
+}
+
+async fn av_set(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return channel_error(ChannelError(
+            422,
+            "a JSON object {video_delay_ms, audio_delay_ms}".into(),
+        ));
+    };
+    let ch = app.channels.clone();
+    match blocking(move || ch.set_av(&id, &body)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => channel_error(e),
+    }
+}
+
 async fn metrics(State(app): State<App>) -> Response {
     use std::fmt::Write;
     let mut m = String::new();
@@ -263,6 +290,19 @@ async fn metrics(State(app): State<App>) -> Response {
         ] {
             let _ = writeln!(m, "lm_mxl_ndi_out_{k}{{{l}}} {v}");
         }
+    }
+    let av = app.channels.av_applied();
+    let _ = writeln!(m, "# TYPE lm_mxl_ndi_av_delay_ms gauge");
+    for (channel, v, a) in av {
+        let c = channel.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = writeln!(
+            m,
+            "lm_mxl_ndi_av_delay_ms{{channel=\"{c}\",essence=\"video\"}} {v}"
+        );
+        let _ = writeln!(
+            m,
+            "lm_mxl_ndi_av_delay_ms{{channel=\"{c}\",essence=\"audio\"}} {a}"
+        );
     }
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], m).into_response()
 }

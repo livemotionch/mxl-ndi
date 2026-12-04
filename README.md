@@ -41,6 +41,9 @@ frame-sync as an option), the UHD → HD and rounded P216 conversions,
   `/api/v1/channels` while the others keep running (the livemixer
   orchestrator's pooled model, like mxl-srt-gateway). See
   [Channels](#channels).
+- **A/V delays** (0.4.0): per channel a video and an audio delay, applied
+  live (`/api/v1/av`, the channel's `av`; the stack's A/V sync contract v1).
+  See [A/V delays](#av-delays).
 
 Rust; the NDI SDK's C API, loaded with `dlopen` and `NDIlib_v5_load()`.
 
@@ -182,6 +185,70 @@ the SDK uses its TCP connection per stream.
   environment holds that same JSON (a restart: the API's changes are kept); a
   different JSON (the container was re-created with a newer list) wins over
   it.
+
+## A/V delays
+
+Per channel a delay per path, `video_delay_ms` and `audio_delay_ms`
+(0–1000 ms each, never an advance; lm-mxl-stack `docs/av-sync-contract.md`,
+v1):
+
+- **Input**: the path is *stamped* that much later than today. The input
+  places frames and samples as before; a delay line in memory then writes
+  natural grain `k` as grain `k + frames` and sample `s` as `s + samples`,
+  when the natural index reaches it. Writes stay at real time (no grain
+  ahead of the clock), so the input's own ring does not limit the delay;
+  the frames are held in memory (1080p v210: 5.5 MB a frame, 1 s at 50p is
+  276 MB). Both modes (`tai`, `framesync`).
+- **Output**: the path is *read* that much later: video grain
+  `N − NDI_OUT_READ_OFFSET_GRAINS − frames`, audio samples `samples` older,
+  against the same output grain (the NDI timecode stays the output grain's
+  time). The routed flows must keep that much history: video
+  `frames + read offset + 2` grains, audio
+  `samples + (read offset + 2) × samples per grain` readable (MXL keeps half
+  its audio buffer readable, i.e. the domain's `history_duration`). With the
+  default 200 ms history at 50p an output delays video by up to 7 frames
+  (140 ms) and audio by up to 140 ms; more needs a longer history of the
+  *source* flow's domain. A delay the routed flows can't hold is refused
+  (422); a route that changes to a shallower flow later shows `state: error`.
+- **Rounding**: video moves in whole frames. The video delay is rounded
+  **up** to whole frames and the excess added to the audio delay, so the
+  A/V difference stays exact to the sample (50p: video 30 ms, audio 0 →
+  2 frames = 40 ms, audio 10 ms = 480 samples).
+- **Live**: a change applies within a loop of the channel's thread, without
+  restarting it, at most one discontinuity on the changed path: video more
+  delay holds a frame for the grains that open up, less skips ahead once
+  (no grain written twice); audio more delay inserts that much silence once,
+  less drops that many samples once. The other path and the other channels
+  are untouched.
+
+API (on `WEB_PORT`):
+
+```
+GET  /api/v1/av
+→ 200 {"version": 1, "channels": [
+        {"id": "cam-ndi", "direction": "input",
+         "video_delay_ms": 0, "audio_delay_ms": 40,
+         "applied": {"video_frames": 0, "audio_samples": 1920, "video_ms": 0.0, "audio_ms": 40.0},
+         "state": "ok" | "pending" | "error", "error": null}]}
+
+PUT  /api/v1/av/{id}          {"video_delay_ms": 0, "audio_delay_ms": 40}
+→ 200 the channel's entry     404 unknown channel     422 invalid / too deep
+```
+
+- `{id}` is the channel id (URL-encoded); with `NDI_INPUTS` /
+  `NDI_OUTPUTS` an input and an output share ids `1`, `2`, …: use the key
+  `in-1` / `out-1` there. A key left out of the `PUT` body keeps its value.
+  `pending`: the channel's thread has not applied it yet (milliseconds);
+  `error`: the routed flows keep too little history (outputs).
+- At start, and in `POST`/`PUT /api/v1/channels`: the channel body's
+  `av: {"video_delay_ms": …, "audio_delay_ms": …}` (absent: 0; a channel
+  `PUT` without `av` keeps the delays). A change of `av` alone never
+  restarts the channel. The delays are saved with the channel list
+  (`NDI_STATE_DIR/channels.json`, channel mode).
+- Metric `lm_mxl_ndi_av_delay_ms{channel="<id>",essence="video"|"audio"}`:
+  the applied delay after rounding (an output sharing an input's id is
+  listed by its key).
+- Discovered sources (`NDI_DISCOVERED`) have no A/V delays.
 
 ## Discovered sources
 

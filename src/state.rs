@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde::Serialize;
 
+use crate::av::AvDelay;
 use crate::channel::{ChannelSpec, Direction};
 use crate::reader::Route;
 
@@ -134,6 +135,10 @@ pub struct InputSlot {
     pub source: Mutex<String>,
     pub enabled: AtomicBool,
     pub stop: AtomicBool,
+    /// A/V delays (the API writes, the thread applies them live)
+    pub av: Mutex<AvDelay>,
+    /// The delays the thread applies now
+    pub av_applied: Mutex<AvDelay>,
     pub status: Mutex<InputStatus>,
 }
 
@@ -146,6 +151,8 @@ impl InputSlot {
             source: Mutex::new(c.source.clone()),
             enabled: AtomicBool::new(c.enabled),
             stop: AtomicBool::new(false),
+            av: Mutex::new(c.av),
+            av_applied: Mutex::new(AvDelay::default()),
             status: Mutex::new(InputStatus {
                 id: c.id.clone(),
                 label: c.label.clone(),
@@ -174,6 +181,8 @@ impl InputSlot {
             source: Mutex::new(name.to_string()),
             enabled: AtomicBool::new(true),
             stop: AtomicBool::new(false),
+            av: Mutex::new(AvDelay::default()),
+            av_applied: Mutex::new(AvDelay::default()),
             status: Mutex::new(InputStatus {
                 id: key.to_string(),
                 label: name.to_string(),
@@ -192,6 +201,7 @@ impl InputSlot {
             enabled: self.enabled.load(Ordering::Relaxed),
             source: lock(&self.source).clone(),
             name: String::new(),
+            av: *lock(&self.av),
         }
     }
 }
@@ -209,6 +219,13 @@ pub struct OutputSlot {
     pub video_route: Mutex<Option<Route>>,
     pub audio_route: Mutex<Option<Route>>,
     pub revision: AtomicU64,
+    /// A/V delays (the API writes, the thread applies them live)
+    pub av: Mutex<AvDelay>,
+    /// Ring depth of the routed flows as the thread opened them: video
+    /// grains, audio buffer samples (the API checks a read delay against it)
+    pub ring: Mutex<(Option<u64>, Option<u64>)>,
+    /// The delays the thread applies now
+    pub av_applied: Mutex<AvDelay>,
     pub status: Mutex<OutputStatus>,
 }
 
@@ -224,6 +241,9 @@ impl OutputSlot {
             video_route: Mutex::new(None),
             audio_route: Mutex::new(None),
             revision: AtomicU64::new(0),
+            av: Mutex::new(c.av),
+            ring: Mutex::new((None, None)),
+            av_applied: Mutex::new(AvDelay::default()),
             status: Mutex::new(OutputStatus {
                 id: c.id.clone(),
                 label: c.label.clone(),
@@ -241,6 +261,7 @@ impl OutputSlot {
             enabled: self.enabled.load(Ordering::Relaxed),
             source: String::new(),
             name: lock(&self.name).clone(),
+            av: *lock(&self.av),
         }
     }
 }

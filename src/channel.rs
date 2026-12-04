@@ -15,6 +15,11 @@
 //! `ndi.source` / `ndi.name` may also be given at the top level (`source`,
 //! `name`). Unknown fields are ignored (the orchestrator sends its own).
 //!
+//! `av: {"video_delay_ms": 0, "audio_delay_ms": 40}` (optional, 0–1000 ms
+//! each) is the channel's A/V delay (`crate::av`, the stack's A/V sync
+//! contract v1); it changes live, without restarting the channel. A `PUT`
+//! without `av` keeps the channel's delays.
+//!
 //! NMOS IDs and MXL flow IDs derive from the node seed and the channel's
 //! key, `in-<id>` / `out-<id>`, so they stay the same across restarts and
 //! changes. With `NDI_INPUTS` / `NDI_OUTPUTS` (no channel JSON) the channels
@@ -23,6 +28,8 @@
 
 use serde::Serialize;
 use serde_json::{json, Value};
+
+use crate::av::AvDelay;
 
 /// Most inputs and outputs per container (each).
 pub const MAX_PER_DIRECTION: usize = 32;
@@ -46,6 +53,8 @@ pub struct ChannelSpec {
     pub source: String,
     /// Output: the NDI source name it sends as (`HOST (name)`)
     pub name: String,
+    /// A/V delays (`av` in the body)
+    pub av: AvDelay,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -110,6 +119,10 @@ impl ChannelSpec {
                 "ndi.name {name:?}: no parentheses (NDI adds `HOST (…)`)"
             ));
         }
+        let av = match v.get("av") {
+            None | Some(Value::Null) => AvDelay::default(),
+            Some(a) => AvDelay::from_json(a, AvDelay::default()).map_err(|e| format!("av: {e}"))?,
+        };
         Ok(ChannelSpec {
             id,
             label,
@@ -117,6 +130,7 @@ impl ChannelSpec {
             enabled,
             source,
             name,
+            av,
         })
     }
 
@@ -139,6 +153,7 @@ impl ChannelSpec {
             "direction": self.direction,
             "enabled": self.enabled,
             "ndi": ndi,
+            "av": self.av.to_json(),
         })
     }
 }
@@ -246,6 +261,19 @@ mod tests {
             ("pgm", "PGM", "out-pgm")
         );
         assert_eq!(ChannelSpec::from_json(&o.to_json(), None).unwrap(), o);
+        assert_eq!(o.av, AvDelay::default());
+        // A/V delays in the body.
+        let a = ChannelSpec::from_json(
+            &json!({"id": "a", "direction": "input", "av": {"video_delay_ms": 30, "audio_delay_ms": 0}}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(a.av, AvDelay::ms(30.0, 0.0));
+        assert_eq!(
+            a.to_json()["av"],
+            json!({"video_delay_ms": 30, "audio_delay_ms": 0})
+        );
+        assert_eq!(ChannelSpec::from_json(&a.to_json(), None).unwrap(), a);
     }
 
     #[test]
@@ -258,6 +286,10 @@ mod tests {
         assert!(
             e(json!({"id": "a", "direction": "output", "ndi": {"name": "X (Y)"}}))
                 .contains("parentheses")
+        );
+        assert!(
+            e(json!({"id": "a", "direction": "input", "av": {"audio_delay_ms": 1001}}))
+                .contains("av")
         );
         assert!(
             ChannelSpec::from_json(&json!({"id": "a", "direction": "input"}), Some("b"))

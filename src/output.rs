@@ -8,6 +8,11 @@
 //! measure the latency. (NDI's `timestamp` is set by the SDK itself, to the
 //! UTC submit time.)
 //!
+//! A/V delays (`crate::av`, the channel's `av`): video is read
+//! `frames` grains earlier, audio `samples` earlier, both against the same
+//! output grain (the NDI timecode stays `t(N − offset)`): the delayed path
+//! shows older content. The routed flows must keep that much history.
+//!
 //! The MXL side is the vision mixer's input reader (`reader.rs`): a stalled
 //! or re-created flow holds the last grain for `NDI_OUT_HOLD_MS`, then black.
 //! Without a route the output sends black and silence (`NDI_OUT_IDLE_BLACK`),
@@ -18,6 +23,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::av::{Applied, AvDelay};
 use crate::config::{Config, OutPixel};
 use crate::convert;
 use crate::mxlio::{self, Api, AudioReader, Clock};
@@ -65,6 +71,9 @@ pub struct Output {
     black_size: (usize, usize),
     revision: u64,
     connections: i32,
+    /// A/V delays applied
+    av: AvDelay,
+    av_applied: Applied,
     sec: Second,
     sec_start: Instant,
 }
@@ -102,6 +111,8 @@ impl Output {
             black_size: (0, 0),
             revision: u64::MAX,
             connections: 0,
+            av: AvDelay::default(),
+            av_applied: Applied::default(),
             sec: Second::default(),
             sec_start: Instant::now(),
         };
@@ -209,9 +220,14 @@ impl Output {
                 }
                 continue;
             }
+            self.check_av();
             let src_idx = n.saturating_sub(self.config.out_read_offset);
             let src_t = self.clock.index_to_time(&self.rate, src_idx);
-            self.video_frame(src_t, now);
+            let video_t = self.clock.index_to_time(
+                &self.rate,
+                src_idx.saturating_sub(self.av_applied.video_frames),
+            );
+            self.video_frame(video_t, src_t, now);
             self.audio_frame(src_t);
             n += 1;
             if self.sec_start.elapsed().as_secs_f64() >= 1.0 {
@@ -220,7 +236,27 @@ impl Output {
         }
     }
 
-    fn video_frame(&mut self, src_t: u64, now: u64) {
+    /// Applies the channel's A/V delays when they changed.
+    fn check_av(&mut self) {
+        let want = *lock(&self.slot.av);
+        if want == self.av {
+            return;
+        }
+        let f = self.config.format;
+        self.av_applied = want.applied(f.rate_n, f.rate_d);
+        tracing::info!(
+            "{}: A/V delay video {} frames, audio {} samples",
+            self.slot.key,
+            self.av_applied.video_frames,
+            self.av_applied.audio_samples
+        );
+        self.av = want;
+        *lock(&self.slot.av_applied) = want;
+    }
+
+    /// Reads the video of TAI `src_t` (delayed) and sends it stamped
+    /// `timecode_t` (the output grain).
+    fn video_frame(&mut self, src_t: u64, timecode_t: u64, now: u64) {
         let (w, h, out_codec) = (
             self.config.format.width as usize,
             self.config.format.height as usize,
@@ -293,7 +329,7 @@ impl Output {
             frame_rate_d: f.rate_d as i32,
             picture_aspect_ratio: fw as f32 / fh.max(1) as f32,
             frame_format_type: ndi::frame_format::PROGRESSIVE,
-            timecode: (src_t / 100) as i64,
+            timecode: (timecode_t / 100) as i64,
             p_data: data.as_ptr() as *mut u8,
             line_stride_in_bytes: (fw * 2) as i32,
             p_metadata: std::ptr::null(),
@@ -351,6 +387,8 @@ impl Output {
         let s0 = self.clock.time_to_index(&self.arate, src_t);
         let s1 = self.clock.time_to_index(&self.arate, src_t + self.period);
         let count = (s1 - s0) as usize;
+        // The audio delay: samples that much older.
+        let s1 = s1.saturating_sub(self.av_applied.audio_samples);
         if count == 0 || count > 48_000 {
             return;
         }
@@ -420,6 +458,10 @@ impl Output {
         let secs = self.sec_start.elapsed().as_secs_f64();
         let s = std::mem::take(&mut self.sec);
         self.sec_start = Instant::now();
+        *lock(&self.slot.ring) = (
+            self.video.grain_count(),
+            self.audio.as_ref().map(|r| r.buffer_length),
+        );
         let mut st = lock(&self.slot.status);
         st.fps = s.frames as f64 / secs;
         if s.frames > 0 {

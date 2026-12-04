@@ -139,6 +139,11 @@ impl VideoInput {
         self.route.as_ref()
     }
 
+    /// Grains in the open flow's ring.
+    pub fn grain_count(&self) -> Option<u64> {
+        self.open.as_ref().and_then(|o| o.reader.grain_count().ok())
+    }
+
     /// The flow's definition, once open.
     pub fn flow(&self) -> Option<&InputFlow> {
         self.open.as_ref().or(self.stale.as_ref()).map(|o| &o.flow)

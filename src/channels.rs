@@ -21,6 +21,7 @@ use std::thread::JoinHandle;
 
 use serde_json::{json, Value};
 
+use crate::av::{self, AvDelay};
 use crate::channel::{self, ChannelSpec, Direction, Saved};
 use crate::config::Config;
 use crate::input::Input;
@@ -47,6 +48,15 @@ impl ChannelError {
     fn failed(m: impl Into<String>) -> Self {
         ChannelError(500, m.into())
     }
+    fn unprocessable(m: impl Into<String>) -> Self {
+        ChannelError(422, m.into())
+    }
+}
+
+/// A channel's A/V slot: an input or an output.
+enum AvSlot {
+    Input(Arc<InputSlot>),
+    Output(Arc<OutputSlot>),
 }
 
 pub struct Channels {
@@ -292,7 +302,17 @@ impl Channels {
         let _ops = lock(&self.ops);
         self.require_dynamic()?;
         let cur = self.find(id).ok_or_else(|| ChannelError::not_found(id))?;
-        let c = ChannelSpec::from_json(body, Some(id)).map_err(ChannelError::bad)?;
+        let mut c = ChannelSpec::from_json(body, Some(id)).map_err(ChannelError::bad)?;
+        if body.get("av").is_none() && c.direction == cur.direction {
+            // A body without `av` keeps the channel's delays.
+            c.av = cur.av;
+        }
+        if c.direction == Direction::Output && c.av != cur.av {
+            if let Some(AvSlot::Output(o)) = self.av_slot(&c.key()) {
+                self.check_output_av(&o, c.av)
+                    .map_err(ChannelError::unprocessable)?;
+            }
+        }
         let all: Vec<ChannelSpec> = self
             .specs()
             .into_iter()
@@ -320,6 +340,7 @@ impl Channels {
                     .find(|s| s.key == key)
                     .ok_or("input gone")?;
                 *lock(&slot.source) = c.source.clone();
+                *lock(&slot.av) = c.av;
                 slot.enabled.store(c.enabled, Ordering::Relaxed);
                 {
                     let mut st = lock(&slot.status);
@@ -339,6 +360,7 @@ impl Channels {
                     .find(|s| s.key == key)
                     .ok_or("output gone")?;
                 *lock(&slot.name) = c.name.clone();
+                *lock(&slot.av) = c.av;
                 slot.enabled.store(c.enabled, Ordering::Relaxed);
                 {
                     let mut st = lock(&slot.status);
@@ -388,6 +410,136 @@ impl Channels {
             }
         }
         Ok(())
+    }
+
+    /// The slot of a channel by id, or by key (`in-<id>`, `out-<id>`: with
+    /// `NDI_INPUTS` / `NDI_OUTPUTS` an input and an output share ids).
+    fn av_slot(&self, id: &str) -> Option<AvSlot> {
+        let ins = self.shared.inputs();
+        let outs = self.shared.outputs();
+        if let Some(s) = ins.iter().find(|s| s.key == id) {
+            return Some(AvSlot::Input(s.clone()));
+        }
+        if let Some(s) = outs.iter().find(|s| s.key == id) {
+            return Some(AvSlot::Output(s.clone()));
+        }
+        let i = ins.iter().find(|s| s.id == id);
+        let o = outs.iter().find(|s| s.id == id);
+        match (i, o) {
+            (Some(i), None) => Some(AvSlot::Input(i.clone())),
+            (None, Some(o)) => Some(AvSlot::Output(o.clone())),
+            _ => None,
+        }
+    }
+
+    /// Whether an output's routed flows keep enough history for `d`.
+    fn check_output_av(&self, o: &OutputSlot, d: AvDelay) -> Result<(), String> {
+        let f = self.config.format;
+        let applied = d.applied(f.rate_n, f.rate_d);
+        let (grains, samples) = *lock(&o.ring);
+        let per_grain = av::AUDIO_RATE * f.rate_d as u64 / f.rate_n.max(1) as u64;
+        match av::output_too_deep(
+            &applied,
+            self.config.out_read_offset,
+            per_grain,
+            grains,
+            samples,
+        ) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn av_entry(&self, slot: &AvSlot) -> Value {
+        let f = self.config.format;
+        match slot {
+            AvSlot::Input(s) => av::entry(
+                &s.id,
+                "input",
+                *lock(&s.av),
+                *lock(&s.av_applied),
+                None,
+                (f.rate_n, f.rate_d),
+            ),
+            AvSlot::Output(s) => {
+                let want = *lock(&s.av);
+                let error = self.check_output_av(s, want).err();
+                av::entry(
+                    &s.id,
+                    "output",
+                    want,
+                    *lock(&s.av_applied),
+                    error,
+                    (f.rate_n, f.rate_d),
+                )
+            }
+        }
+    }
+
+    /// `GET /api/v1/av`.
+    pub fn av_list(&self) -> Value {
+        let mut list: Vec<Value> = self
+            .shared
+            .inputs()
+            .into_iter()
+            .map(|s| self.av_entry(&AvSlot::Input(s)))
+            .collect();
+        list.extend(
+            self.shared
+                .outputs()
+                .into_iter()
+                .map(|s| self.av_entry(&AvSlot::Output(s))),
+        );
+        json!({"version": 1, "channels": list})
+    }
+
+    /// `PUT /api/v1/av/{id}`: applied live; a key left out keeps its value.
+    pub fn set_av(&self, id: &str, body: &Value) -> Result<Value, ChannelError> {
+        let _ops = lock(&self.ops);
+        let slot = self
+            .av_slot(id)
+            .ok_or_else(|| ChannelError::not_found(id))?;
+        let cur = match &slot {
+            AvSlot::Input(s) => *lock(&s.av),
+            AvSlot::Output(s) => *lock(&s.av),
+        };
+        let d = AvDelay::from_json(body, cur).map_err(ChannelError::unprocessable)?;
+        match &slot {
+            AvSlot::Input(s) => *lock(&s.av) = d,
+            AvSlot::Output(s) => {
+                self.check_output_av(s, d)
+                    .map_err(ChannelError::unprocessable)?;
+                *lock(&s.av) = d;
+            }
+        }
+        if d != cur {
+            tracing::info!("{id}: A/V delays {}", d.to_json());
+            self.save();
+        }
+        Ok(self.av_entry(&slot))
+    }
+
+    /// Applied delays by channel id (metrics): (id, video ms, audio ms);
+    /// an output whose id an input has too is listed by its key.
+    pub fn av_applied(&self) -> Vec<(String, f64, f64)> {
+        let f = self.config.format;
+        let mut v: Vec<(String, f64, f64)> = Vec::new();
+        for s in self.shared.inputs() {
+            let a = lock(&s.av_applied).applied(f.rate_n, f.rate_d);
+            v.push((s.id.clone(), a.video_ms, a.audio_ms));
+        }
+        let n_in = v.len();
+        for s in self.shared.outputs() {
+            let a = lock(&s.av_applied).applied(f.rate_n, f.rate_d);
+            // NDI_INPUTS / NDI_OUTPUTS: an output may share an input's id.
+            let id = if v[..n_in].iter().any(|e| e.0 == s.id) {
+                s.key.clone()
+            } else {
+                s.id.clone()
+            };
+            v.push((id, a.video_ms, a.audio_ms));
+        }
+        v
     }
 
     fn save(&self) {

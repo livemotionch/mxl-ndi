@@ -92,6 +92,7 @@ async fn status(State(app): State<App>) -> Json<serde_json::Value> {
             "in_sync": c.in_sync, "in_color": c.in_color, "in_bandwidth": c.in_bandwidth,
             "out_pixel": c.out_pixel,
             "out_read_offset_grains": c.out_read_offset, "audio_channels": c.audio_channels,
+            "output_audio_flows": c.out_audio_flows, "output_audio_channels": c.out_audio_channels,
             "discovery_server": c.ndi_discovery_server, "extra_ips": c.ndi_extra_ips, "groups": c.ndi_groups,
         },
         "cpu_percent": cpu,

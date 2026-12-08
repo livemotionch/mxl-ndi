@@ -178,7 +178,11 @@ impl Channels {
                 lock(&self.threads).insert(slot.key.clone(), t);
             }
             Direction::Output => {
-                let slot = OutputSlot::new(c);
+                let slot = OutputSlot::new(
+                    c,
+                    self.config.out_audio_flows,
+                    self.config.out_audio_channels,
+                );
                 let output = Output::new(
                     &self.api,
                     &self.ndi,
@@ -186,7 +190,7 @@ impl Channels {
                     self.shared.clone(),
                     slot.clone(),
                 )?;
-                nmos::add_output(&self.node, &slot)?;
+                nmos::add_output(&self.node, &self.config, &slot)?;
                 let mut list = self
                     .shared
                     .outputs
@@ -369,7 +373,7 @@ impl Channels {
                 }
                 if c.label != cur.label {
                     *lock(&slot.label) = c.label.clone();
-                    nmos::add_output(&self.node, &slot)?;
+                    nmos::add_output(&self.node, &self.config, &slot)?;
                 }
             }
         }

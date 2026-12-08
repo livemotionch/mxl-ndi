@@ -777,7 +777,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "lm-mxl-ndi"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "libc",
@@ -790,6 +790,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -866,8 +867,8 @@ dependencies = [
 
 [[package]]
 name = "mxl-nmos"
-version = "0.1.1"
-source = "git+https://github.com/LeeO86/mxl-nmos?tag=v0.1.1#f949a69fe07c67156296a0996ee0389d05b4eefa"
+version = "0.2.0"
+source = "git+https://github.com/livemotionch/mxl-nmos?tag=v0.2.0-lm.2#a3615d72c6a0fbedc964fc3caae62089ccb5b256"
 dependencies = [
  "axum",
  "futures",

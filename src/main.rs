@@ -174,7 +174,13 @@ async fn run(config: Config) -> ExitCode {
 
     let shared = Shared::new();
     let connections_path = config.state_dir.join("connections.json");
-    let node = match nmos::build(&config, shared.clone(), connections_path.clone()) {
+    let channel_map_path = config.state_dir.join("channel_map.json");
+    let node = match nmos::build(
+        &config,
+        shared.clone(),
+        connections_path.clone(),
+        channel_map_path.clone(),
+    ) {
         Ok(n) => n,
         Err(e) => return abort(&config, EX_CONFIG, format!("NMOS: {e}")),
     };
@@ -251,6 +257,10 @@ async fn run(config: Config) -> ExitCode {
         for (_, key, reason) in node.restore(saved).await {
             tracing::warn!("saved connection of {key} not restored: {reason}");
         }
+    }
+    if let Some(map) = nmos::load_channel_map(&channel_map_path) {
+        let taken = node.restore_channel_map(map);
+        tracing::info!("IS-08 map restored ({taken} channels)");
     }
     let nmos_server = match node.bind(([0, 0, 0, 0], config.nmos_port).into()).await {
         Ok(s) => s,

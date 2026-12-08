@@ -87,7 +87,7 @@ async function tick() {
   document.getElementById('outputs').innerHTML =
     '<tr><th>Output</th><th>NDI source</th><th>Conn.</th><th>Video route</th><th>Audio route</th><th>State</th><th>fps</th><th>Late / held / black / skipped</th><th>Convert / send (video, audio)</th><th>Audio gaps</th></tr>' +
     s.outputs.map(o => `<tr><td>${esc(o.label || o.index)}</td><td>${esc(o.address || o.name)}</td><td>${o.connections}</td>
-      <td>${route(o.video_route)}</td><td>${route(o.audio_route)}<div class="small">${esc(o.audio_state)}</div></td>
+      <td>${route(o.video_route)}</td><td>${route(o.audio_route)}<div class="small">${esc(o.audio_state)}${(o.audio_flows || []).slice(1).filter(a => a.route).length ? ` · +${(o.audio_flows || []).slice(1).filter(a => a.route).length} flow(s)` : ''} · ${o.audio_channels || 0} ch</div></td>
       <td><span class="s ${esc(o.state)}">${esc(o.state)}</span>${o.error ? `<div class="err">${esc(o.error)}</div>` : ''}</td>
       <td>${f(o.fps)}</td><td>${o.late} / ${o.held} / ${o.black} / ${o.skipped}</td>
       <td>${f(o.convert_ms, 2)} / ${f(o.send_ms, 2)}, ${f(o.audio_send_ms, 2)} ms</td>

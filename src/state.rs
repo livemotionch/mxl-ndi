@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde::Serialize;
 
+use crate::audiomix::AudioMap;
 use crate::av::AvDelay;
 use crate::channel::{ChannelSpec, Direction};
 use crate::reader::Route;
@@ -102,11 +103,19 @@ pub struct OutputStatus {
     pub address: String,
     pub connections: i32,
     pub video_route: Option<Route>,
+    /// The route and state of audio receiver 1 (as `audio_flows[0]`)
     pub audio_route: Option<Route>,
     /// The MXL reader's state (ok, holding, no_signal, no_route, ...)
     pub state: String,
     pub error: Option<String>,
     pub audio_state: String,
+    /// Every audio receiver (`OUTPUT_AUDIO_FLOWS`), receiver 1 first
+    pub audio_flows: Vec<AudioFlowStatus>,
+    /// Channels the output sends (`OUTPUT_AUDIO_CHANNELS`)
+    pub audio_channels: usize,
+    /// Per output channel `[receiver (1-based), channel (1-based)]`, or null
+    /// (silence): the IS-08 map
+    pub audio_map: Vec<Option<[usize; 2]>>,
     pub fps: f64,
     pub frames_sent: u64,
     /// Frames sent from an older grain than wanted, held, or black
@@ -122,6 +131,16 @@ pub struct OutputStatus {
     pub convert_ms: f64,
     pub send_ms: f64,
     pub audio_send_ms: f64,
+}
+
+/// One audio receiver of an output.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AudioFlowStatus {
+    pub route: Option<Route>,
+    /// no_route, waiting: …, ok, unsupported: …, error: …
+    pub state: String,
+    /// Channels of the flow, once open
+    pub channels: usize,
 }
 
 /// One NDI input: its thread reads `source` and `enabled`; the API writes
@@ -217,7 +236,10 @@ pub struct OutputSlot {
     pub enabled: AtomicBool,
     pub stop: AtomicBool,
     pub video_route: Mutex<Option<Route>>,
-    pub audio_route: Mutex<Option<Route>>,
+    /// One per audio receiver (`OUTPUT_AUDIO_FLOWS`), receiver 1 first
+    pub audio_routes: Mutex<Vec<Option<Route>>>,
+    /// The IS-08 map (`OUTPUT_AUDIO_CHANNELS` entries)
+    pub audio_map: Mutex<Arc<AudioMap>>,
     pub revision: AtomicU64,
     /// A/V delays (the API writes, the thread applies them live)
     pub av: Mutex<AvDelay>,
@@ -230,7 +252,8 @@ pub struct OutputSlot {
 }
 
 impl OutputSlot {
-    pub fn new(c: &ChannelSpec) -> Arc<OutputSlot> {
+    /// `flows` audio receivers, `channels` output channels (identity map).
+    pub fn new(c: &ChannelSpec, flows: usize, channels: usize) -> Arc<OutputSlot> {
         Arc::new(OutputSlot {
             id: c.id.clone(),
             key: c.key(),
@@ -239,7 +262,8 @@ impl OutputSlot {
             enabled: AtomicBool::new(c.enabled),
             stop: AtomicBool::new(false),
             video_route: Mutex::new(None),
-            audio_route: Mutex::new(None),
+            audio_routes: Mutex::new(vec![None; flows]),
+            audio_map: Mutex::new(Arc::new(crate::audiomix::identity(channels))),
             revision: AtomicU64::new(0),
             av: Mutex::new(c.av),
             ring: Mutex::new((None, None)),

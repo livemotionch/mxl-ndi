@@ -80,6 +80,11 @@ pub struct Config {
     pub out_hold_max: Duration,
     /// Send black and silence while an output has no route or signal
     pub out_idle_black: bool,
+    /// Audio receivers per NDI output (`OUTPUT_AUDIO_FLOWS`, 1–16)
+    pub out_audio_flows: usize,
+    /// Audio channels an NDI output sends (`OUTPUT_AUDIO_CHANNELS`, 1–64):
+    /// its IS-08 output's channels
+    pub out_audio_channels: usize,
     // NDI SDK
     /// Discovery server(s), `host[:port]`, comma separated
     pub ndi_discovery_server: Option<String>,
@@ -296,6 +301,8 @@ impl Config {
             out_read_offset: parse("NDI_OUT_READ_OFFSET_GRAINS", 1)?,
             out_hold_max: Duration::from_millis(parse("NDI_OUT_HOLD_MS", 1000)?),
             out_idle_black: boolean("NDI_OUT_IDLE_BLACK", true)?,
+            out_audio_flows: ranged("OUTPUT_AUDIO_FLOWS", 8, 1, 16)?,
+            out_audio_channels: ranged("OUTPUT_AUDIO_CHANNELS", 16, 1, 64)?,
             ndi_discovery_server: var("NDI_DISCOVERY_SERVER"),
             ndi_extra_ips: var("NDI_EXTRA_IPS"),
             ndi_groups: var("NDI_GROUPS"),

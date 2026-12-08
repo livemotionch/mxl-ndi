@@ -5,7 +5,15 @@
 //! it with that grain's TAI time as the NDI `timecode` (100 ns units), then
 //! the audio samples of the same grain period (FLTP), with the same
 //! timecode. A receiver (this bridge's NDI input) can so keep A/V sync and
-//! measure the latency. (NDI's `timestamp` is set by the SDK itself, to the
+//! measure the latency.
+//!
+//! Audio (lm-mxl-stack `docs/output-audio-contract.md`): `OUTPUT_AUDIO_FLOWS`
+//! audio receivers, all read at the same sample index (with the audio delay),
+//! and `OUTPUT_AUDIO_CHANNELS` channels sent, each taken from one receiver's
+//! channel by the IS-08 map (`crate::audiomix`) or silent. A receiver without
+//! a flow, or whose samples are not there in time, is silence on the channels
+//! mapped from it; the output keeps sending. A new map applies at the next
+//! audio block. (NDI's `timestamp` is set by the SDK itself, to the
 //! UTC submit time.)
 //!
 //! A/V delays (`crate::av`, the channel's `av`): video is read
@@ -23,17 +31,71 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::audiomix::{self, AudioMap};
 use crate::av::{Applied, AvDelay};
 use crate::config::{Config, OutPixel};
 use crate::convert;
 use crate::mxlio::{self, Api, AudioReader, Clock};
 use crate::ndi::{self, fourcc, NdiApi};
 use crate::reader::{Instances, Route, VideoInput};
-use crate::state::{lock, OutputSlot, Shared};
+use crate::state::{lock, AudioFlowStatus, OutputSlot, Shared};
 
 /// NMOS receiver labels of a label base: `<label> Video`, `<label> Audio`.
 pub fn labels(label: &str) -> (String, String) {
     (format!("{label} Video"), format!("{label} Audio"))
+}
+
+/// One audio receiver of the output.
+#[derive(Default)]
+pub struct AudioIn {
+    pub route: Option<Route>,
+    pub reader: Option<AudioReader>,
+    /// When to try opening the reader again (TAI ns)
+    pub retry: u64,
+    pub state: String,
+}
+
+/// Reads `count` samples ending at sample index `end` from every receiver
+/// in `need` that has a reader, all at the same index, into `bufs[i]`. The
+/// writers may finish this period's samples a little after the video grain:
+/// waits for them up to 5 ms, all receivers together. Returns which
+/// receivers were read; a reader that fails is dropped (opened again later).
+pub fn read_block(
+    inputs: &mut [AudioIn],
+    bufs: &mut [Vec<Vec<f32>>],
+    need: &[bool],
+    end: u64,
+    count: usize,
+) -> Vec<bool> {
+    let mut ok = vec![false; inputs.len()];
+    for attempt in 0..6 {
+        let mut missing = false;
+        for (i, a) in inputs.iter_mut().enumerate() {
+            if ok[i] || !need.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(r) = &a.reader else {
+                continue;
+            };
+            let buf = &mut bufs[i];
+            buf.resize(r.channels.max(1), Vec::new());
+            match r.read(end, count, buf) {
+                Ok(true) => ok[i] = true,
+                Ok(false) => missing = true,
+                Err(e) => {
+                    a.state = format!("error: {e}");
+                    a.reader = None;
+                }
+            }
+        }
+        if !missing {
+            break;
+        }
+        if attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    ok
 }
 
 #[derive(Default)]
@@ -61,10 +123,11 @@ pub struct Output {
     period: u64,
     video: VideoInput,
     instances: Instances,
-    audio_route: Option<Route>,
-    audio: Option<AudioReader>,
-    audio_retry: u64,
-    audio_buf: Vec<Vec<f32>>,
+    /// One per audio receiver
+    audio_in: Vec<AudioIn>,
+    /// Samples of the current block, per receiver and channel
+    audio_bufs: Vec<Vec<Vec<f32>>>,
+    audio_map: Arc<AudioMap>,
     planar_audio: Vec<f32>,
     frame_buf: Vec<u8>,
     black: Vec<u8>,
@@ -101,10 +164,9 @@ impl Output {
             sender: None,
             sender_name: String::new(),
             instances: Instances::default(),
-            audio_route: None,
-            audio: None,
-            audio_retry: 0,
-            audio_buf: Vec::new(),
+            audio_in: Vec::new(),
+            audio_bufs: Vec::new(),
+            audio_map: Arc::new(AudioMap::new()),
             planar_audio: Vec::new(),
             frame_buf: Vec::new(),
             black: Vec::new(),
@@ -176,16 +238,60 @@ impl Output {
         }
         self.revision = rev;
         let v = lock(&slot.video_route).clone();
-        let a = lock(&slot.audio_route).clone();
+        let routes = lock(&slot.audio_routes).clone();
+        self.audio_map = lock(&slot.audio_map).clone();
         self.video.set_route(v.clone());
-        if a != self.audio_route {
-            self.audio_route = a.clone();
-            self.audio = None;
-            self.audio_retry = 0;
+        self.audio_in.resize_with(routes.len(), AudioIn::default);
+        self.audio_bufs.resize(routes.len(), Vec::new());
+        for (a, route) in self.audio_in.iter_mut().zip(&routes) {
+            if a.route != *route {
+                a.route = route.clone();
+                a.reader = None;
+                a.retry = 0;
+            }
         }
         let mut st = lock(&slot.status);
         st.video_route = v;
-        st.audio_route = a;
+        st.audio_route = routes.first().cloned().flatten();
+        st.audio_channels = self.audio_map.len();
+        st.audio_map = self
+            .audio_map
+            .iter()
+            .map(|e| e.map(|(r, c)| [r + 1, c + 1]))
+            .collect();
+    }
+
+    /// Opens the routed audio receivers' readers (retried once a second).
+    fn open_audio(&mut self, now: u64) {
+        for (i, a) in self.audio_in.iter_mut().enumerate() {
+            if a.reader.is_some() || now < a.retry {
+                continue;
+            }
+            let Some(route) = a.route.clone() else {
+                a.state = "no_route".into();
+                continue;
+            };
+            a.retry = now + 1_000_000_000;
+            let r = self
+                .instances
+                .get(&self.api, &route.domain)
+                .and_then(|inst| inst.audio_reader(route.flow).map_err(|e| e.to_string()));
+            match r {
+                Ok(r) if r.rate.numerator == 48_000 && r.rate.denominator == 1 => {
+                    tracing::info!(
+                        "{}: audio {}: reading {} ({} channels)",
+                        self.slot.key,
+                        i + 1,
+                        route.flow,
+                        r.channels
+                    );
+                    a.reader = Some(r);
+                    a.state = "ok".into();
+                }
+                Ok(r) => a.state = format!("unsupported: {} Hz (48 kHz only)", r.rate.numerator),
+                Err(e) => a.state = format!("waiting: {e}"),
+            }
+        }
     }
 
     pub fn run(mut self) {
@@ -354,86 +460,36 @@ impl Output {
     }
 
     fn audio_frame(&mut self, src_t: u64) {
-        let now = self.clock.now();
-        if self.audio.is_none() && now >= self.audio_retry {
-            if let Some(route) = self.audio_route.clone() {
-                self.audio_retry = now + 1_000_000_000;
-                let r = self
-                    .instances
-                    .get(&self.api, &route.domain)
-                    .and_then(|i| i.audio_reader(route.flow).map_err(|e| e.to_string()));
-                let mut st = lock(&self.slot.status);
-                match r {
-                    Ok(r) if r.rate.numerator == 48_000 && r.rate.denominator == 1 => {
-                        tracing::info!(
-                            "{}: reading audio {} ({} channels)",
-                            self.slot.key,
-                            route.flow,
-                            r.channels
-                        );
-                        self.audio = Some(r);
-                        st.audio_state = "ok".into();
-                    }
-                    Ok(r) => {
-                        st.audio_state =
-                            format!("unsupported: {} Hz (48 kHz only)", r.rate.numerator)
-                    }
-                    Err(e) => st.audio_state = format!("waiting: {e}"),
-                }
-            } else {
-                lock(&self.slot.status).audio_state = "no_route".into();
-            }
-        }
+        self.open_audio(self.clock.now());
         let s0 = self.clock.time_to_index(&self.arate, src_t);
         let s1 = self.clock.time_to_index(&self.arate, src_t + self.period);
         let count = (s1 - s0) as usize;
-        // The audio delay: samples that much older.
+        // The audio delay: samples that much older, the same index for every
+        // receiver.
         let s1 = s1.saturating_sub(self.av_applied.audio_samples);
         if count == 0 || count > 48_000 {
             return;
         }
-        let channels = self
-            .audio
-            .as_ref()
-            .map_or(self.config.audio_channels, |r| r.channels)
-            .max(1);
-        self.audio_buf.resize(channels, Vec::new());
-        let mut ok = false;
-        if let Some(r) = &self.audio {
-            // The writer may finish this period's samples a little after
-            // the video grain: wait for them up to 5 ms.
-            for attempt in 0..6 {
-                match r.read(s1, count, &mut self.audio_buf) {
-                    Ok(true) => {
-                        ok = true;
-                        break;
-                    }
-                    Ok(false) => {
-                        if attempt < 5 {
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
-                    }
-                    Err(e) => {
-                        lock(&self.slot.status).audio_state = format!("error: {e}");
-                        self.audio = None;
-                        break;
-                    }
-                }
-            }
-            if !ok {
-                lock(&self.slot.status).audio_gaps += 1;
-            }
-        } else if !self.config.out_idle_black {
+        let open = self.audio_in.iter().any(|a| a.reader.is_some());
+        if !open && !self.config.out_idle_black {
             return;
         }
-        self.planar_audio.clear();
+        let need = audiomix::needed(&self.audio_map, self.audio_in.len());
+        let ok = read_block(&mut self.audio_in, &mut self.audio_bufs, &need, s1, count);
+        let gap = self
+            .audio_in
+            .iter()
+            .enumerate()
+            .any(|(i, a)| need[i] && a.reader.is_some() && !ok[i]);
+        audiomix::mix(
+            &self.audio_map,
+            &self.audio_bufs,
+            &ok,
+            count,
+            &mut self.planar_audio,
+        );
+        let channels = self.audio_map.len().max(1);
         self.planar_audio.resize(channels * count, 0.0);
-        if ok {
-            for (c, b) in self.audio_buf.iter().enumerate() {
-                let n = b.len().min(count);
-                self.planar_audio[c * count..c * count + n].copy_from_slice(&b[..n]);
-            }
-        }
         let af = ndi::AudioFrame {
             sample_rate: 48_000,
             no_channels: channels as i32,
@@ -451,7 +507,11 @@ impl Output {
         }
         self.sec.audio_send_ns += t0.elapsed().as_nanos() as u64;
         self.sec.audio_frames += 1;
-        lock(&self.slot.status).audio_frames += 1;
+        let mut st = lock(&self.slot.status);
+        st.audio_frames += 1;
+        if gap {
+            st.audio_gaps += 1;
+        }
     }
 
     fn publish(&mut self) {
@@ -460,9 +520,24 @@ impl Output {
         self.sec_start = Instant::now();
         *lock(&self.slot.ring) = (
             self.video.grain_count(),
-            self.audio.as_ref().map(|r| r.buffer_length),
+            self.audio_in
+                .iter()
+                .filter_map(|a| a.reader.as_ref().map(|r| r.buffer_length))
+                .min(),
         );
         let mut st = lock(&self.slot.status);
+        st.audio_flows = self
+            .audio_in
+            .iter()
+            .map(|a| AudioFlowStatus {
+                route: a.route.clone(),
+                state: a.state.clone(),
+                channels: a.reader.as_ref().map_or(0, |r| r.channels),
+            })
+            .collect();
+        if let Some(first) = st.audio_flows.first() {
+            st.audio_state = first.state.clone();
+        }
         st.fps = s.frames as f64 / secs;
         if s.frames > 0 {
             st.convert_ms = s.convert_ns as f64 / s.frames as f64 / 1e6;
@@ -478,6 +553,92 @@ impl Output {
         }
         if let Some(sender) = self.sender.as_ref().filter(|_| st.address.is_empty()) {
             st.address = sender.source_name();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mxlio::{flowdef, Instance};
+    use uuid::Uuid;
+
+    fn tone(flow: usize, channel: usize, sample: u64) -> f32 {
+        let hz = [440.0, 1000.0][flow] * (channel + 1) as f64;
+        (0.1 * (flow + 1) as f64
+            * (2.0 * std::f64::consts::PI * hz * sample as f64 / 48_000.0).sin()) as f32
+    }
+
+    /// Contract §4 (media): two MXL flows with known tones on receivers 1
+    /// and 2 end up on the mapped channels of the block the output sends, read
+    /// at the same sample index; an unrouted channel and a receiver without a
+    /// flow are silent. Needs libmxl (`LD_LIBRARY_PATH`):
+    /// `cargo test -- --ignored two_mxl_flows`.
+    #[test]
+    #[ignore]
+    fn two_mxl_flows_on_the_mapped_channels() {
+        let api = mxlio::load().expect("libmxl");
+        let dir = tempfile::tempdir().unwrap();
+        let inst = Instance::new(&api, dir.path()).unwrap();
+        let clock = Clock::new(api.clone());
+        let end = clock.index_now(&mxlio::rational(48_000, 1));
+        let count = 960;
+        let mut writers = Vec::new();
+        let mut inputs = Vec::new();
+        for (flow, channels) in [(0usize, 2usize), (1, 4)] {
+            let id = Uuid::new_v4();
+            let (mut w, _) = inst
+                .writer(&flowdef::audio(id, "t", "t", "test", channels))
+                .unwrap();
+            w.write_samples(end, count, |slices| {
+                for (c, (a, b)) in slices.iter_mut().enumerate() {
+                    let la = a.len();
+                    let first = end - count as u64;
+                    for (k, v) in a.iter_mut().enumerate() {
+                        *v = tone(flow, c, first + k as u64);
+                    }
+                    for (k, v) in b.iter_mut().enumerate() {
+                        *v = tone(flow, c, first + (la + k) as u64);
+                    }
+                }
+            })
+            .unwrap();
+            inputs.push(AudioIn {
+                reader: Some(inst.audio_reader(id).unwrap()),
+                ..AudioIn::default()
+            });
+            writers.push(w);
+        }
+        inputs.push(AudioIn::default()); // receiver 3: no flow
+                                         // out 0–1 ← in1 0–1, out 2 ← in2 3, out 3 ← in2 3, out 4 unrouted,
+                                         // out 5 ← in3 0 (no flow).
+        let map: AudioMap = vec![
+            Some((0, 0)),
+            Some((0, 1)),
+            Some((1, 3)),
+            Some((1, 3)),
+            None,
+            Some((2, 0)),
+        ];
+        let need = audiomix::needed(&map, inputs.len());
+        let mut bufs = vec![Vec::new(); inputs.len()];
+        let ok = read_block(&mut inputs, &mut bufs, &need, end, count);
+        assert_eq!(ok, vec![true, true, false]);
+        let mut out = Vec::new();
+        audiomix::mix(&map, &bufs, &ok, count, &mut out);
+        let first = end - count as u64;
+        for (k, want) in [
+            (0, Some((0, 0))),
+            (1, Some((0, 1))),
+            (2, Some((1, 3))),
+            (3, Some((1, 3))),
+            (4, None),
+            (5, None),
+        ] {
+            for s in 0..count {
+                let expect = want.map_or(0.0, |(f, c)| tone(f, c, first + s as u64));
+                assert_eq!(out[k * count + s], expect, "out {k} sample {s}");
+            }
         }
     }
 }

@@ -27,13 +27,17 @@ frame-sync as an option), the UHD → HD and rounded P216 conversions,
   `video/v210` flow in the house format (e.g. 1080p50) and an `audio/float32`
   48 kHz flow, TAI-locked. The flows always exist: black and silence without a
   source.
-- **MXL → NDI out.** Each NDI output reads an MXL video and audio flow (routed
-  with IS-05) and sends them as an NDI source (`HOST (NDI Out 1)`): video as
-  UYVY (8-bit) or P216 (10-bit), audio as planar float (FLTP).
+- **MXL → NDI out.** Each NDI output reads an MXL video flow and up to
+  `OUTPUT_AUDIO_FLOWS` audio flows (routed with IS-05) and sends them as an NDI
+  source (`HOST (NDI Out 1)`): video as UYVY (8-bit) or P216 (10-bit), audio as
+  `OUTPUT_AUDIO_CHANNELS` channels of planar float (FLTP), each taken from one
+  audio flow's channel by the output's IS-08 map (see [Output audio](#output-audio)).
 - **NMOS** (BCP-007-03, `mxl-nmos`): one node and device; per NDI input an
   IS-04 video and audio **sender** (`NDI In 1 Video`, `NDI In 1 Audio`), per
-  NDI output an IS-05 video and audio **receiver** (`NDI Out 1 Video`, ...).
-  Routes and input sources are kept across restarts.
+  NDI output an IS-05 video and `OUTPUT_AUDIO_FLOWS` audio **receivers**
+  (`NDI Out 1 Video`, `NDI Out 1 Audio`, `NDI Out 1 Audio 2`, ...) and an IS-08
+  Channel Mapping API. Routes, the channel map and input sources are kept across
+  restarts.
 - Status page and JSON (`/api/status`), `GET /api/sources`,
   `PUT /api/inputs/<n>`, `/metrics` for Prometheus — as lm-mxl-omt.
 - **Channels** (0.2.0): with `NDI_CHANNELS_JSON` the inputs and outputs are
@@ -44,6 +48,9 @@ frame-sync as an option), the UHD → HD and rounded P216 conversions,
 - **A/V delays** (0.4.0): per channel a video and an audio delay, applied
   live (`/api/v1/av`, the channel's `av`; the stack's A/V sync contract v1).
   See [A/V delays](#av-delays).
+- **Output audio** (0.5.0): per NDI output several audio receivers and an
+  IS-08 channel map (lm-mxl-stack output-audio contract v1). See
+  [Output audio](#output-audio).
 
 Rust; the NDI SDK's C API, loaded with `dlopen` and `NDIlib_v5_load()`.
 
@@ -186,6 +193,39 @@ the SDK uses its TCP connection per stream.
   different JSON (the container was re-created with a newer list) wins over
   it.
 
+## Output audio
+
+lm-mxl-stack `docs/output-audio-contract.md` (v1): an output embeds a channel
+plan of tracks from several audio flows.
+
+- **Receivers.** Per output `OUTPUT_AUDIO_FLOWS` (default 8, 1–16) IS-05 audio
+  receivers: the first as before (key `out-<id>-audio`, `<label> Audio`, same id,
+  description and tags), then `out-<id>-audio-<n>` labelled `<label> Audio <n>`
+  with the first one's tags and `urn:x-livemotion:audio-flow: ["<n>"]`. Each is
+  `audio/float32`, 48 kHz, 1–64 channels, connected on its own and restored after a
+  restart.
+- **IS-08** (`/x-nmos/channelmapping/v1.0/` on the NMOS port; the device lists
+  `urn:x-nmos:control:cm-ctrl/v1.0`). One input per audio receiver, id
+  `<output>-audio-<n>` (`parent` = that receiver, 64 channels, reordering, block
+  size 1), one output per NDI output, id `<output>` (`OUTPUT_AUDIO_CHANNELS`
+  channels, default 16; `source_id` null; `routable_inputs` = its inputs in
+  receiver order, then `null`). `<output>` is the output's key `out-<id>` with any
+  character outside `[A-Za-z0-9_-]` (a `.` in the channel id) as `_`.
+- **Map.** Output channel *k* takes one receiver's channel or is silent; a
+  receiver channel may go to several output channels. Default (never activated):
+  channel *k* ← receiver 1, channel *k*. Activations (immediate or scheduled) apply
+  at the next audio block, change no IS-05 connection and restart nothing. The
+  active map is saved in `NDI_STATE_DIR/channel_map.json` and restored at start.
+- **Media.** Every audio receiver is read at the same sample index, with the
+  output's audio delay, so tracks of different flows stay in sync with each other
+  and the video. A receiver without a flow, or whose samples are not there within
+  5 ms, is silence on the channels mapped from it (`audio_gaps`); the output keeps
+  sending `OUTPUT_AUDIO_CHANNELS` channels. A channel past a flow's channel count
+  is silent.
+- **Status.** `/api/status` per output: `audio_flows` (route, state, channels per
+  receiver), `audio_channels`, `audio_map` (`[receiver, channel]` per output
+  channel, 1-based, or null); `audio_route` / `audio_state` are receiver 1's.
+
 ## A/V delays
 
 Per channel a delay per path, `video_delay_ms` and `audio_delay_ms`
@@ -313,6 +353,8 @@ before.
 | `NDI_OUT_READ_OFFSET_GRAINS` | 1 | How many grains behind now the outputs read |
 | `NDI_OUT_HOLD_MS` | 1000 | Hold a stalled MXL flow this long, then black |
 | `NDI_OUT_IDLE_BLACK` | true | Send black and silence without a route |
+| `OUTPUT_AUDIO_FLOWS` | 8 | Audio receivers per NDI output (1–16), see [Output audio](#output-audio) |
+| `OUTPUT_AUDIO_CHANNELS` | 16 | Audio channels each NDI output sends (1–64): its IS-08 output's channels |
 | `NDI_AVAHI` | `internal` | Entrypoint: `internal`, `host` or `off` (see Discovery) |
 | `NDI_DISCOVERY_SERVER` | – | NDI discovery server(s), `host[:port]`, comma separated |
 | `NDI_EXTRA_IPS` | – | Hosts to query for sources without mDNS, comma separated |
@@ -326,7 +368,7 @@ before.
 | `MXL_OUTPUT_DOMAIN_DIR` | `<scan>/ndi-bridge` | The input flows' domain |
 | `MXL_HISTORY_MS` | 200 | Ring length of a new output domain |
 | `MXL_CLEANUP_ON_EXIT` | false | Remove the output domain on exit |
-| `NDI_STATE_DIR` | `/config` | Sources and IS-05 connections, kept across restarts |
+| `NDI_STATE_DIR` | `/config` | Sources, IS-05 connections and the IS-08 map, kept across restarts |
 | `NDI_DISCOVERED` | false | Offer every discovered source, received only while enabled (see [Discovered sources](#discovered-sources)) |
 | `NDI_DISCOVERED_EXCLUDE` | – | `*` globs on the full NDI name (`HOST (Name)`, case-insensitive) left out, comma separated |
 | `NDI_DISCOVERED_MAX` | 256 | Most sources offered |

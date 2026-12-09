@@ -26,11 +26,15 @@
 //! timestamp jitter moves frames between grains. A sender with another rate
 //! or a free-running clock comes out frame-synchronised: two frames for one
 //! grain → the later one is dropped; a grain without a frame → the last one
-//! is repeated (one clean event each time the drift reaches an edge). `D` is
-//! picked again (a resync) when frames keep coming a grain later than their
-//! mapping or the source clock jumps, and shortened by whole periods when
-//! every frame of the last two seconds would have fitted a period earlier
-//! (latency trim).
+//! is repeated (one clean event each time the drift reaches an edge). `D`
+//! starts at the measured transit plus `NDI_IN_MARGIN_MS` (5 ms). A video
+//! grain or an audio frame written less than that margin before its time
+//! (its grain's time; its first sample's) makes `D` longer at once, by whole
+//! periods (a *raise*: readers never wait for this input, whatever the network
+//! does; the audio is checked too, as it may come later than the picture). `D`
+//! is shortened by whole periods when every grain and sample of the last 10 s
+//! would still have been in time with the margin a period earlier (latency
+//! trim: up at once, down slowly). A source clock jump places again.
 //!
 //! `framesync`: NDI's own frame-sync (`NDIlib_framesync_*`, a time-base
 //! corrector with dynamic audio resampling). Once per grain, just after its
@@ -114,12 +118,16 @@ struct Timing {
     delay: i64,
     /// The delay was moved so frames sit on their grain's time
     centred: bool,
-    /// Consecutive frames more than a grain later than their mapping
-    late_run: u32,
-    /// Largest transit in the current trim window, and the window's start
-    win_max: i64,
+    /// The least time before their time video grains and audio samples were
+    /// written in the current trim window (ns), and the window's start
+    win_video_early: Option<i64>,
+    win_audio_early: Option<i64>,
     win_start: Instant,
 }
+
+/// A trim needs this long without a frame that would have landed late a
+/// grain earlier: up at once, down slowly (as the audio mixer's delay).
+const TRIM_WINDOW_S: u64 = 10;
 
 /// Per-second counters for rates.
 #[derive(Default)]
@@ -133,6 +141,8 @@ struct Second {
     transit_sum: f64,
     transit_n: u64,
     transit_max: f64,
+    video_early_min: Option<f64>,
+    audio_early_min: Option<f64>,
     latency_sum: f64,
     latency_n: u64,
 }
@@ -474,47 +484,48 @@ impl Input {
         let transit = (arrival as i64).saturating_sub(ts_ns);
         let p = self.period as i64;
         let extra = self.config.in_delay_ns as i64;
+        let margin = self.config.in_margin_ns as i64;
         let mut resync = false;
+        let mut trimmed = 0i64;
         match &mut self.timing {
             None => {
                 self.timing = Some(Timing {
-                    delay: transit + extra,
+                    delay: transit + extra + margin,
                     centred: false,
-                    late_run: 0,
-                    win_max: transit,
+                    win_video_early: None,
+                    win_audio_early: None,
                     win_start: Instant::now(),
                 });
             }
             Some(t) if video => {
-                let late = transit + extra - t.delay;
-                // The source clock jumped (or restarted): place again now.
-                if late.abs() > 4 * p {
-                    t.delay = transit + extra;
+                // The source clock jumped (or restarted): place again now. A
+                // frame landing late by less is handled where it is written
+                // (`raise`): the input goes later by whole grains.
+                if (transit + extra + margin - t.delay).abs() > 4 * p {
+                    t.delay = transit + extra + margin;
                     t.centred = false;
+                    t.win_video_early = None;
+                    t.win_audio_early = None;
+                    t.win_start = Instant::now();
                     resync = true;
-                } else if late > p {
-                    t.late_run += 1;
-                    if t.late_run >= 3 {
-                        t.delay = transit + extra;
-                        t.centred = false;
-                        t.late_run = 0;
+                } else if t.win_start.elapsed().as_secs() >= TRIM_WINDOW_S {
+                    // Trim when every video grain and audio sample of the
+                    // window would still have been in time, with the margin, a
+                    // period (or more) earlier (a delay picked in a startup
+                    // burst, or raised for a spike that is over). Whole
+                    // periods: the frames stay centred on their grains.
+                    let slack = match (t.win_video_early, t.win_audio_early) {
+                        (Some(v), Some(a)) => Some(v.min(a)),
+                        (v, a) => v.or(a),
+                    }
+                    .map(|e| e - margin);
+                    if let Some(slack) = slack.filter(|s| *s >= p) {
+                        trimmed = slack.div_euclid(p) * p;
+                        t.delay -= trimmed;
                         resync = true;
                     }
-                } else {
-                    t.late_run = 0;
-                }
-                t.win_max = t.win_max.max(transit);
-                if t.win_start.elapsed().as_secs() >= 2 {
-                    // Trim when the slowest frame of the window would still
-                    // have landed in time a period (or more) earlier (a
-                    // delay picked in a startup burst). Whole periods: the
-                    // frames stay centred on their grains.
-                    let slack = t.delay - (t.win_max + extra);
-                    if slack >= p {
-                        t.delay -= slack.div_euclid(p) * p;
-                        resync = true;
-                    }
-                    t.win_max = transit;
+                    t.win_video_early = None;
+                    t.win_audio_early = None;
                     t.win_start = Instant::now();
                 }
             }
@@ -522,7 +533,17 @@ impl Input {
         }
         if resync {
             self.av_shift = None;
-            lock(&self.slot.status).resyncs += 1;
+            let mut st = lock(&self.slot.status);
+            st.resyncs += 1;
+            if trimmed > 0 {
+                st.trims += 1;
+                drop(st);
+                tracing::info!(
+                    "{}: every frame of the last {TRIM_WINDOW_S} s was in time a grain earlier: placing {} ms earlier",
+                    self.slot.key,
+                    trimmed / 1_000_000
+                );
+            }
         }
         let d = self.timing.as_ref().unwrap().delay;
         if video && self.time_base != Some(TimeBase::Arrival) && transit.abs() < 10_000_000_000 {
@@ -532,6 +553,50 @@ impl Input {
             self.sec.transit_max = self.sec.transit_max.max(ms);
         }
         (ts_ns + d).max(0) as u64
+    }
+
+    /// A video grain (`video`) or an audio frame's first sample is written
+    /// `early` ns before its time. Kept for the status and the trim window;
+    /// less than the margin places the input later at once, by whole grains
+    /// (true). Only once the delay is picked (`tai` mode).
+    fn note_early(&mut self, video: bool, early: i64) -> bool {
+        let Some(t) = &mut self.timing else {
+            return false;
+        };
+        let ms = early as f64 / 1e6;
+        let (win, sec) = if video {
+            (&mut t.win_video_early, &mut self.sec.video_early_min)
+        } else {
+            (&mut t.win_audio_early, &mut self.sec.audio_early_min)
+        };
+        *win = Some(win.map_or(early, |w| w.min(early)));
+        *sec = Some(sec.map_or(ms, |s| s.min(ms)));
+        let margin = self.config.in_margin_ns as i64;
+        if early >= margin {
+            return false;
+        }
+        let p = self.period as i64;
+        let short = margin - early;
+        let add = (short + p - 1) / p * p;
+        t.delay += add;
+        t.win_video_early = None;
+        t.win_audio_early = None;
+        t.win_start = Instant::now();
+        self.av_shift = None;
+        {
+            let mut st = lock(&self.slot.status);
+            st.resyncs += 1;
+            st.raises += 1;
+        }
+        tracing::info!(
+            "{}: {} written {:.1} ms before its time (margin {} ms): placing {} ms later",
+            self.slot.key,
+            if video { "a video grain" } else { "audio" },
+            ms,
+            margin / 1_000_000,
+            add / 1_000_000
+        );
+        true
     }
 
     /// A TAI time's position on the grain clock in grains: `j.0` is grain
@@ -663,7 +728,13 @@ impl Input {
         }
         let mut j = self.placer.place(self.position(target), interval);
         let now_idx = self.clock.index_now(&self.rate);
-        if j + 3 < now_idx || j > now_idx + 3 {
+        let far_off = j + 3 < now_idx || j > now_idx + 3;
+        if !far_off {
+            // How long before its grain's time this frame is written.
+            let t_j = self.clock.index_to_time(&self.rate, j) as i64;
+            self.note_early(true, t_j - arrival as i64);
+        }
+        if far_off {
             // Mapping far off (a delay picked from a stalled first frame):
             // place this frame now and pick the delay again.
             if let Some(t) = &mut self.timing {
@@ -794,6 +865,13 @@ impl Input {
         let mut target = self.map(ts, arrival, false);
         if let Some(shift) = self.av_shift {
             target = (ts + shift).max(0) as u64;
+        }
+        // How long before its first sample's time this frame is written; too
+        // short places the input later, this frame included.
+        if self.note_early(false, target as i64 - arrival as i64) {
+            if let Some(t) = &self.timing {
+                target = (ts + t.delay).max(0) as u64;
+            }
         }
         let s0 = self.clock.time_to_index(&self.arate, target);
         // SAFETY: FLTP, `ch` channels of `stride` floats each.
@@ -1178,6 +1256,8 @@ impl Input {
             st.transit_max_ms = None;
         }
         st.latency_ms = (s.latency_n > 0).then(|| s.latency_sum / s.latency_n as f64);
+        st.video_early_min_ms = s.video_early_min;
+        st.audio_early_min_ms = s.audio_early_min;
         st.ts_jitter_ms = self.smoother.jitter_ms();
         if let Some(((_total, dropped), q, conns)) = perf {
             st.ndi_dropped_video = dropped.video_frames;

@@ -62,6 +62,15 @@ pub struct InputStatus {
     /// (with `timestamp`: from submission at the sender)
     pub transit_ms: Option<f64>,
     pub transit_max_ms: Option<f64>,
+    /// How long before their time the input wrote its video grains and audio
+    /// samples (ms, the least of the last second; `tai` mode). Below
+    /// `NDI_IN_MARGIN_MS` the input places itself later.
+    pub video_early_min_ms: Option<f64>,
+    pub audio_early_min_ms: Option<f64>,
+    /// Times the input placed itself later because a frame landed less than
+    /// the margin before its time, and times it trimmed back
+    pub raises: u64,
+    pub trims: u64,
     /// MXL grain time − the sender's timestamp: the delay this input adds
     /// from the sender's frame time to the grain it writes
     pub latency_ms: Option<f64>,

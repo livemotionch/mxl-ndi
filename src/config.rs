@@ -68,6 +68,10 @@ pub struct Config {
     pub in_hold: Duration,
     /// Added to the delay every input picks at the first frame
     pub in_delay_ns: u64,
+    /// `tai` inputs: how long before its time a frame's grain and samples
+    /// must be in the flows; a frame that lands later places the input later
+    /// at once, by whole grains (`NDI_IN_MARGIN_MS`)
+    pub in_margin_ns: u64,
     pub in_scale: bool,
     pub in_sync: SyncMode,
     /// `NDIlib_recv_color_format_e` of the inputs (best or fastest)
@@ -293,6 +297,7 @@ impl Config {
             in_loss,
             in_hold: Duration::from_millis(parse("NDI_IN_HOLD_MS", 1000)?),
             in_delay_ns: parse::<u64>("NDI_IN_DELAY_MS", 0)? * 1_000_000,
+            in_margin_ns: parse::<u64>("NDI_IN_MARGIN_MS", 5)?.min(100) * 1_000_000,
             in_scale: boolean("NDI_IN_SCALE", true)?,
             in_sync,
             in_color,

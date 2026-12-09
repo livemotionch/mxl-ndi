@@ -88,7 +88,7 @@ async fn status(State(app): State<App>) -> Json<serde_json::Value> {
         "channel_api": app.channels.dynamic(),
         "settings": {
             "in_loss": c.in_loss, "in_hold_ms": c.in_hold.as_millis() as u64,
-            "in_delay_ms": c.in_delay_ns / 1_000_000, "in_scale": c.in_scale,
+            "in_delay_ms": c.in_delay_ns / 1_000_000, "in_margin_ms": c.in_margin_ns / 1_000_000, "in_scale": c.in_scale,
             "in_sync": c.in_sync, "in_color": c.in_color, "in_bandwidth": c.in_bandwidth,
             "out_pixel": c.out_pixel,
             "out_read_offset_grains": c.out_read_offset, "audio_channels": c.audio_channels,

@@ -94,15 +94,22 @@ the timestamp (+ the TAI−UTC offset), else by arrival. Video frame times are
 smoothed (a phase/period loop, `src/placement.rs`): submit timestamps jitter
 by a few ms, and placed raw, a sender whose frames sit near a grain edge
 judders (a drop and a repeat every few frames). At the first frame the input
-picks a delay `D` = arrival − sender time + `NDI_IN_DELAY_MS`; once the loop
+picks a delay `D` = arrival − sender time + `NDI_IN_DELAY_MS` + `NDI_IN_MARGIN_MS`; once the loop
 settled (16 frames) it moves `D` by up to half a period so frames sit on their
 grain's time. A frame of sender time `ts` goes to the grain nearest `ts + D`
 (a sender at the house rate stays on its grain until a quarter grain past the
 edge, so drift gives one clean drop or repeat), its audio to the sample index
 of `ts + D`. So A/V keep the sync they had at the sender and neither network
-nor timestamp jitter moves frames between grains. `D` is picked again (a
-*resync*) when frames keep arriving a grain late or the sender's clock jumps,
-and shortened by whole periods when a 2 s window shows it could be. The status
+nor timestamp jitter moves frames between grains. A video grain or an audio
+frame written less than `NDI_IN_MARGIN_MS` (5 ms) before its time makes `D`
+longer at once by whole periods (a *raise*, 0.6.0: before, only frames a
+whole grain late, three in a row, re-placed the input, and the audio was not
+checked, so a slower network made the audio late for readers such as the
+audio mixer); `D` is shortened by whole periods when every grain and sample of
+a 10 s window would still have been in time a period earlier (before 0.6.0:
+video only, 2 s). A jump of the sender's clock places again. The status
+shows `video_early_min_ms` / `audio_early_min_ms` (how long before their time
+the last second's grains and samples were written), `raises` and `trims`. The status
 shows the sender's timestamp jitter (`ts_jitter_ms`). A new connection to an
 idle sender first gets that sender's last frame, seconds old: it is skipped
 (`stale`) and doesn't decide the time base.
@@ -348,6 +355,7 @@ before.
 | `NDI_IN_LOSS` | `hold` | `hold` (last frame for `NDI_IN_HOLD_MS`, then black) or `black` |
 | `NDI_IN_HOLD_MS` | 1000 | |
 | `NDI_IN_DELAY_MS` | 0 | Extra delay on top of the measured one (more jitter headroom) |
+| `NDI_IN_MARGIN_MS` | 5 | `tai` inputs: how long before its time a grain or an audio frame must be written; one that lands later places the input later at once, by whole grains (0.6.0) |
 | `NDI_IN_SCALE` | true | Scale sources of another size; false: refuse them |
 | `NDI_OUT_PIXEL` | `uyvy` | `uyvy` (8-bit) or `p216` (10-bit) |
 | `NDI_OUT_READ_OFFSET_GRAINS` | 1 | How many grains behind now the outputs read |
@@ -496,8 +504,9 @@ Known gaps:
   alpha (UYVA/PA16 alpha is dropped) or 4:4:4.
 - No byte counters in the SDK: NDI bandwidth is not on the status page
   (measured with `scripts/vm/ndibw.sh`, nftables).
-- As lm-mxl-omt: the latency trim keeps the delay over the slowest frame of
-  2 s, so a single slow frame can keep an input at 2 grains (40 ms).
+- The latency trim keeps the delay over the slowest frame (or audio frame) of
+  10 s plus the margin, so a slow frame every few seconds keeps an input a
+  grain later (20 ms at 50p).
 - NDI discovery over mDNS needs an avahi-daemon; the image runs one in the
   container as root before dropping to `RUN_AS`.
 - The NDI ports are the SDK's (5960, 5961 and up): another NDI process on the
